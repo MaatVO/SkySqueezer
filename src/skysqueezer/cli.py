@@ -91,6 +91,10 @@ def main(argv=None):
         if update.check_and_update(force_notice=True):
             print("updated; run sks-dl again")
         return
+    if a.cmd in (None, "app", "serve", "agent"):
+        from . import applog
+
+        applog.setup({"agent": "agent", "serve": "serve"}.get(a.cmd, "app"))
     if a.cmd in (None, "app"):
         if not a.no_update:
             from . import update

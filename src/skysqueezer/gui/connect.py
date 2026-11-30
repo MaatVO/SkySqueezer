@@ -11,19 +11,22 @@ import asyncio
 import importlib
 import secrets
 import socket
+import sys
 import threading
 import time
 
 import asyncssh
 from nicegui import Client, app, run, ui
 
-from .. import __version__, backend, remote, sshconfig, update
+from .. import __version__, applog, backend, remote, sshconfig, update
 from . import logo, tour
 from .messages import display_version
 from .theme import apply_theme
 
 # one user, one app: the open connections outlive page reloads
 STATE: dict = {"sessions": {}, "local": False, "active": "new", "pages": set(), "seq": 0}
+RECONNECT_S = 30.0  # NiceGUI pings the page every 0.8x and gives up after 0.4x this: a busy app (a long plan in
+# another thread holds the GIL) must not drop the page. Its default, 3 s, drops it after a 2 s stall.
 QUIT_GRACE = 8.0  # seconds without any open page before the app quits (a reload reconnects well within this)
 # the browser's own "Leave page?" prompt; app-initiated navigation sets window.edhQuiet first
 LEAVE_JS = """<script>
@@ -168,6 +171,7 @@ def build_connect_page():
                     ui.label("SkySqueezer is closed").classes("edh-title")
                     ui.label("You can close this tab. Download jobs keep running.").classes("edh-muted")
             form_pane.set_visibility(True)
+            applog.log.info("quit from the app's Quit button")
             await asyncio.sleep(0.3)
             await _quit()
 
@@ -283,19 +287,40 @@ async def _quit():
     app.shutdown()
 
 
+async def _gone_for(seconds: float) -> bool:
+    """Wait until no page has been open for ``seconds`` of time the app could answer in: a stalled event loop
+    (busy machine, a long computation) does not count, the browser could not reconnect meanwhile."""
+    pages, quiet, step = STATE["pages"], 0.0, 0.25
+    while quiet < seconds:
+        t = time.monotonic()
+        await asyncio.sleep(step)
+        if pages:
+            return False
+        quiet += min(time.monotonic() - t, 2 * step)
+    return True
+
+
 def _track_page(client):
     """Quit when the last app page is gone for QUIT_GRACE seconds (browser tab closed; reloads come back)."""
     pages = STATE["pages"]
 
     async def gone():
         pages.discard(client.id)
-        await asyncio.sleep(QUIT_GRACE)
-        if not pages:
-            print("the app page was closed: quitting (download jobs keep running).", flush=True)
-            await _quit()
+        applog.log.info("app page disconnected (%d open)", len(pages))
+        if pages or not await _gone_for(QUIT_GRACE):
+            return
+        applog.log.info("no app page for %.0f s: quitting (the browser tab was closed or lost its connection)",
+                        QUIT_GRACE)
+        print("the app page was closed: quitting (download jobs keep running).", flush=True)
+        await _quit()
+
+    def back():
+        pages.add(client.id)
+        applog.log.info("app page connected (%d open)", len(pages))
 
     pages.add(client.id)
-    client.on_connect(lambda: pages.add(client.id))
+    applog.log.info("app page opened (%d open)", len(pages))
+    client.on_connect(back)
     client.on_disconnect(gone)
 
 
@@ -478,8 +503,8 @@ def _warm_up(delay: float = 1.5):
     for name in ("skysqueezer.gui.app", "skysqueezer.service"):
         try:
             importlib.import_module(name)
-        except Exception:  # noqa: BLE001 - the page that needs it imports it again and reports the problem
-            pass
+        except Exception:  # the page that needs it imports it again and reports the problem
+            applog.log.warning("warm-up import of %s failed", name, exc_info=True)
 
 
 def serve_local(port: int = 0, open_browser: bool = True):
@@ -515,11 +540,17 @@ def serve_local(port: int = 0, open_browser: bool = True):
             await sess.close()
 
     app.on_shutdown(close)
+    app.on_shutdown(lambda: applog.log.info("app stopped"))
     app.on_startup(lambda: threading.Thread(target=_warm_up, name="sks-dl-warm-up", daemon=True).start())
+    app.on_startup(lambda: asyncio.create_task(applog.watch_loop()))
+    app.on_exception(lambda e: applog.log.error("interface error", exc_info=e))
     path = f"/?token={tok}"
     print("SkySqueezer (connects to a server over SSH)")
     print(f"  http://localhost:{port}{path}")
-    print("  Closing the browser tab (or Ctrl+C) quits; download jobs keep running.", flush=True)
+    print("  Closing the browser tab (or Ctrl+C) quits; download jobs keep running.")
+    if applog.path("app").exists():
+        print(f"  Log: {applog.path('app')}")
+    sys.stdout.flush()
     ui.run(host="127.0.0.1", port=port, title="SkySqueezer", show=path if open_browser else False, reload=False,
-           favicon=logo.PNG_DATA_URL, dark=True, show_welcome_message=False, storage_secret=secrets.token_hex(16),
+           favicon=logo.PNG_DATA_URL, dark=True, show_welcome_message=False, reconnect_timeout=RECONNECT_S, storage_secret=secrets.token_hex(16),
            uvicorn_logging_level="warning")

@@ -462,6 +462,10 @@ def _merge_est(ests: list[dict]) -> dict:
         out[k] = sum(e[k] for e in ests)
     for k in ("download_measured", "zarr_measured"):
         out[k] = all(e[k] for e in ests)
+    for k in ("download", "zarr"):  # relative errors: the parts' absolute errors add in quadrature
+        errs = [e.get(f"{k}_err") for e in ests]
+        out[f"{k}_err"] = (math.sqrt(sum((r * e[k]) ** 2 for r, e in zip(errs, ests))) / out[k]
+                           if out[k] and all(r is not None for r in errs) else None)
     out["ratios"] = {n: r for e in ests for n, r in e["ratios"].items()}
     out["eta_s"] = sum(e["eta_s"] for e in ests) if all(e["eta_s"] for e in ests) else None
     return out

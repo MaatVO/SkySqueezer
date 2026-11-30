@@ -237,7 +237,21 @@ class JobSpec:
         d = read_json(path)
         if d is None:
             raise FileNotFoundError(path)
-        return cls.from_dict(d.get("spec", d))
+        return cls.parse(d)
+
+    @classmethod
+    def parse(cls, d) -> "JobSpec":
+        """A job file's content: ``{"spec": …}`` (the app's "Download job.json"), a job folder's ``job.json``
+        (``{"id", "spec", …}``) or the spec itself. ValueError when it is none of them."""
+        if not isinstance(d, dict):
+            raise ValueError("not a job file (expected a JSON object)")  # noqa: TRY004 - one error for any bad file
+        sp = d.get("spec", d)
+        if not isinstance(sp, dict) or not sp.get("dataset"):
+            raise ValueError("not a job file (no dataset in it)")
+        try:
+            return cls.from_dict(sp)
+        except (TypeError, KeyError, AttributeError) as e:
+            raise ValueError(f"not a valid job file ({type(e).__name__}: {e})") from e
 
     @property
     def output_dir(self) -> Path:

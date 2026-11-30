@@ -1,5 +1,6 @@
 """Job management: the same output must never be written by two jobs, a job never runs twice at once."""
 
+import json
 import threading
 import time
 
@@ -121,3 +122,18 @@ def test_delete_removes_a_custom_spool(home):
     (sp / "chunk").write_bytes(b"x" * 100)
     service.job_delete(job.name)
     assert not job.exists() and not sp.exists()
+
+
+def test_job_file_shapes_load_the_same_spec(tmp_path):
+    """"Load job.json" takes the app's download ({"spec"}), a job folder's job.json ({"id", "spec"}) or a bare spec."""
+    s = JobSpec.from_dict({"dataset": "era5-single-levels-atmosphere", "variables": ["t2m"],
+                           "time": {"start": "2020-01-01", "end": "2020-01-31"}, "area": {"mode": "global"}})
+    d = s.to_dict()
+    for shape in ({"spec": d}, {"id": "20261130-x", "created": 1.0, "app_version": "1", "spec": d}, d):
+        assert JobSpec.parse(shape).to_dict() == d
+        f = tmp_path / "x.job.json"
+        f.write_text(json.dumps(shape))
+        assert JobSpec.load(f).to_dict() == d  # the CLI reads the same files
+    for bad in ([1, 2], {"spec": "x"}, {"hello": 1}, {"dataset": "x", "time": "soon"}):
+        with pytest.raises(ValueError, match="job file"):
+            JobSpec.parse(bad)

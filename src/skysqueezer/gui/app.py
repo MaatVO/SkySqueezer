@@ -325,7 +325,8 @@ def open_snippet(path: str) -> str:
 
 PLAN_CACHE_SIZE = 48  # plans the form keeps: going back to an earlier choice shows its plan at once
 PLAN_CACHE_TTL = 300  # s: quota use and the CDS checks are read again after this
-SAMPLE_REQUESTS = 20  # requests of one "measure on a sample" (service.sample.DEFAULT_REQUESTS)
+SAMPLE_REQUESTS = 40  # requests of one "measure on a sample": keep equal to sample.DEFAULT_REQUESTS (the GUI may run
+# without the service modules, on a server connection)
 PRESETS = {
     "Europe": (-25.0, 34.0, 45.0, 72.0),
     "Italy": (6.5, 35.5, 18.6, 47.1),
@@ -533,6 +534,42 @@ def kpi(label: str, value: str, sub: str = "", cls: str = "", help: str = ""):
         ui.label(value).classes(f"edh-kpi-value {cls}")
         if sub:
             ui.label(sub).classes("edh-muted text-caption")
+
+
+SHORT_LIST = 6  # longer lists of outputs or levels are summed up in the Summary, in full under "All outputs"
+
+
+def outputs_brief(names: list[str]) -> str:
+    """A short line for a list of output variables: the names when few, else what they have in common
+    ("15 variables × mean, min, max"). Outputs are ``<var>_<stat>`` when a variable has several statistics."""
+    if len(names) <= SHORT_LIST:
+        return ", ".join(names)
+    groups: OrderedDict[str, list[str]] = OrderedDict()
+    for n in names:
+        base, _, st = n.rpartition("_")
+        if base and st in STATS:
+            groups.setdefault(base, []).append(st)
+        else:
+            groups.setdefault(n, [])
+    kinds = {tuple(v) for v in groups.values()}
+    if len(kinds) == 1:
+        stats = next(iter(kinds))
+        return f"{len(groups)} variables" + (f" × {', '.join(stats)}" if stats else "")
+    return f"{len(groups)} variables · {len(names)} outputs"
+
+
+def names_brief(names: list[str], show: int = 3) -> str:
+    """"blh, cp, d2m and 20 more" for a long list of names."""
+    names = list(names)
+    if len(names) <= SHORT_LIST:
+        return ", ".join(names)
+    return f"{', '.join(names[:show])} and {len(names) - show} more"
+
+
+def levels_brief(levels: list) -> str:
+    if len(levels) <= SHORT_LIST:
+        return ", ".join(map(str, levels))
+    return f"{len(levels)} levels · {levels[0]} … {levels[-1]}"
 
 
 def kv(k, v, cls="", help: str = ""):
@@ -1241,8 +1278,19 @@ def build_page(be, local: bool = False, embedded: bool = False):
                         launch_btn = ui.button("Launch job", icon="rocket_launch").props(
                             "unelevated no-caps size=lg").classes("edh-primary-btn w-full")
                         launch_why = ui.label().classes("edh-muted text-caption").props("role=status")
-                        ui.button("Download job.json", icon="file_download", on_click=lambda: save_job_file()).props(
-                            "flat no-caps color=grey-5").classes("w-full")
+                        with ui.row().classes("w-full gap-1 no-wrap items-center"):
+                            ui.button("Download job.json", icon="file_download", on_click=lambda: save_job_file()).props(
+                                "flat no-caps color=grey-5").classes("grow")
+                            ui.button("Load job.json", icon="file_upload",
+                                      on_click=lambda: job_uploader.run_method("pickFiles")).props(
+                                "flat no-caps color=grey-5").classes("grow")
+                            tip("Fill this form from a job file (downloaded here, or a job folder's job.json). "
+                                "Check the plan, then launch it.")
+                        job_uploader = ui.upload(auto_upload=True, max_file_size=1_000_000,
+                                                 on_upload=lambda e: load_job_file(e),
+                                                 on_rejected=lambda: ui.notify("That file is too big for a job file",
+                                                                               type="negative")
+                                                 ).props('accept=".json,application/json"').classes("hidden")
                     ui.label("Runs in the background: you can close this page.").classes("edh-muted text-caption")
 
                 # narrow screens: the Summary comes last, thousands of pixels down. This bar keeps the cost in view and
@@ -2340,6 +2388,13 @@ def build_page(be, local: bool = False, embedded: bool = False):
             while len(ctx["plan_cache"]) > PLAN_CACHE_SIZE:
                 ctx["plan_cache"].popitem(last=False)
 
+    def plan_lock() -> asyncio.Lock:
+        """Plans run one at a time. A big selection takes seconds to plan; several at once (each form change,
+        the layouts planned ahead) would compete for the CPU and the newest would come last."""
+        if "plan_lock" not in ctx:
+            ctx["plan_lock"] = asyncio.Lock()
+        return ctx["plan_lock"]
+
     async def fetch_plan(spec_d: dict, follow: bool) -> dict:
         key = plan_key(spec_d, follow)
         res = cached_plan(key)
@@ -2377,7 +2432,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
             if cached_plan(key) is not None:
                 continue
             try:
-                r = await be.call("plan", spec=d, connections=int(f["connections"] or 1), follow=lay == rec)
+                async with plan_lock():
+                    if seq != ctx["plan_seq"]:
+                        return
+                    r = await be.call("plan", spec=d, connections=int(f["connections"] or 1), follow=lay == rec)
             except BackendError:
                 return
             if seq != ctx["plan_seq"]:
@@ -2436,7 +2494,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     return
             try:
                 spec_ = build_spec()
-                res = await fetch_plan(spec_.to_dict(), f["chunk_layout"] is None)
+                async with plan_lock():  # one plan at a time: a form changed meanwhile skips the stale ones
+                    if seq != ctx["plan_seq"]:
+                        return
+                    res = await fetch_plan(spec_.to_dict(), f["chunk_layout"] is None)
             except (BackendError, ValueError) as e:
                 res = {"ok": False, "error": str(e)}
             if seq != ctx["plan_seq"]:
@@ -2649,19 +2710,32 @@ def build_page(be, local: bool = False, embedded: bool = False):
             kv("Grid", " × ".join(map(str, s["space"])) + (" points" if f["mode"] == "points" else ""),
                help=HELP_GRID)
             if s["levels"]:
-                kv("Levels", ", ".join(map(str, s["levels"])))
-            for part in plan.get("parts") or []:
+                kv("Levels", levels_brief(s["levels"]))
+            parts = plan.get("parts") or []
+            for part in parts:
                 own = (f" · {part['first'][:10]} → {part['last'][:10]}"
                        if part.get("first") and (part["first"], part["last"]) != (s["first"], s["last"]) else "")
-                kv(part["dataset"], f"{', '.join(part['outputs'])} · {part['requests']:,} requests{own}")
-            if not plan.get("parts"):
-                kv("Outputs", ", ".join(s["outputs"]))
+                kv(part["dataset"], f"{outputs_brief(part['outputs'])} · {part['requests']:,} requests{own}")
+            if not parts:
+                kv("Outputs", outputs_brief(s["outputs"]))
             kv("Chunks", chunking.TITLES[plan["layout"]] + (" (recommended)" if plan["layout"] == rec_of()[0] else ""),
                help=HELP_CHUNKS)
-            for w in s["warnings"]:
+            for w in dict.fromkeys(s["warnings"]):  # once each, in order
                 with ui.row().classes("items-start gap-2 no-wrap"):
                     ui.icon("warning_amber", color="warning", size="xs")
                     ui.label(w).classes("text-caption text-warning")
+            lists = [(p["dataset"], p["outputs"]) for p in parts] if parts else [("Outputs", s["outputs"])]
+            long_levels = len(s["levels"] or []) > SHORT_LIST
+            if long_levels or any(len(o) > SHORT_LIST for _, o in lists):
+                n_out = sum(len(o) for _, o in lists)
+                with ui.expansion(f"All outputs ({n_out:,})" + (" and levels" if long_levels else "")).props(
+                        "dense header-class=\"q-px-none edh-muted\"").classes("w-full edh-summary-more"):
+                    if long_levels:
+                        ui.label("Levels").classes("edh-kpi-label")
+                        ui.label(", ".join(map(str, s["levels"]))).classes("text-caption")
+                    for name, outs in lists:
+                        ui.label(name).classes("edh-kpi-label pt-1")
+                        ui.label(", ".join(outs)).classes("text-caption").style("overflow-wrap: anywhere")
 
     def render_chunking(plan):
         rows = plan["rows"]
@@ -2752,6 +2826,19 @@ def build_page(be, local: bool = False, embedded: bool = False):
         await refresh_jobs()
 
     launch_btn.on_click(launch)
+
+    async def load_job_file(e):
+        """A job file chosen with "Load job.json": its settings fill the form, nothing starts by itself."""
+        try:
+            raw = await e.file.read()
+            spec_ = JobSpec.parse(json.loads(raw.decode("utf-8")))
+        except (ValueError, UnicodeDecodeError) as ex:  # JSONDecodeError is a ValueError
+            ui.notify(f"{e.file.name}: {ex}", type="negative", multi_line=True)
+            return
+        finally:
+            job_uploader.reset()
+        clone(spec_.to_dict(), suffix="")
+        ui.notify(f"Loaded {e.file.name}: check the plan, then launch the job", type="positive")
 
     def save_job_file():
         try:
@@ -3160,8 +3247,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
             return "job definition unreadable"
         tt = spec.get("time") or {}
         parts = [p for p in spec.get("parts") or [] if isinstance(p, dict)]
-        what = (" + ".join(f"{p.get('dataset')} ({', '.join(p.get('variables') or [])})" for p in parts) if parts
-                else f"{spec.get('dataset')} · {', '.join(spec.get('variables') or [])}")
+        what = (" + ".join(f"{p.get('dataset')} ({names_brief(p.get('variables') or [])})" for p in parts) if parts
+                else f"{spec.get('dataset')} · {names_brief(spec.get('variables') or [])}")
         return (f"{what} · {tt.get('start')} → {tt.get('end')}"
                 + ("" if tt.get("freq") in (None, "none") else f" · {FREQS.get(tt['freq'], tt['freq'])}"))
 
@@ -3455,6 +3542,15 @@ def build_page(be, local: bool = False, embedded: bool = False):
             dlg.on("hide", lambda: t.cancel())
         dlg.open()
 
+    def known_key(name: str | None, src: str) -> str | None:
+        """The job's key if this machine has it (a job file from someone else names theirs), else the default."""
+        d = ctx["keys"] or {}
+        mine = [k["name"] for k in d.get("keys") or [] if k.get("provider", "edh") == src]
+        if name and name in mine:
+            return name
+        return (d.get("defaults") or {}).get(src) or (d.get("default") if src == "edh" else None) or \
+            (mine[0] if mine else None)
+
     def set_parts_from(spec_: JobSpec):
         """A combined job's datasets back in the form: the first is the main dataset, the others are added."""
         ps = spec_.parts
@@ -3475,7 +3571,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         render_extras()
         later(load_extras)
 
-    def clone(sp: dict):
+    def clone(sp: dict, suffix: str = "_copy"):
+        """A job's settings back in the New job form (Clone on a job card, or "Load job.json")."""
         spec_ = JobSpec.from_dict(sp)
         t, a, o, dl = spec_.time, spec_.area, spec_.output, spec_.download
         src = spec_.source or "edh"
@@ -3489,12 +3586,12 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if src == "cds":
             f["levels"] = [f"{x:g}" for x in (spec_.levels or [])]
         src_toggle.value = src  # f["source"] already says so: the handler leaves the form alone
-        ctx["keysel"][src] = dl.key
+        ctx["keysel"][src] = known_key(dl.key, src)
         f.update(collection=spec_.collection, dataset=spec_.dataset, variables=spec_.variables,
                  levels=spec_.levels or [], start=t.start, end=t.end, start_hour=t.start_hour, end_hour=t.end_hour, freq=t.freq, hours=t.hours,
                  tz_offset=t.tz_offset, stats=dict(t.stats), mode=a.mode, west=a.west, south=a.south, east=a.east,
                  north=a.north, points="\n".join(f"{p.name}, {p.lat}, {p.lon}" for p in a.points),
-                 lon_convention=a.lon_convention, directory=o.directory, name=o.name + "_copy",
+                 lon_convention=a.lon_convention, directory=o.directory, name=o.name + suffix,
                  out_format="icechunk" if not o.export_zarr else "both" if o.keep_icechunk else "zarr",
                  lossless=o.keepbits is None,
                  keepbits=o.keepbits or 13, chunk_layout=o.chunk_layout, chunk_time=o.chunk_time,
@@ -3503,7 +3600,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                  shard_auto=o.shard_auto, shard_time=o.shard_time or 1, shard_space=o.shard_space or 4,
                  prune_history=o.prune_history,
                  extra_attrs="\n".join(f"{k} = {v}" for k, v in o.extra_attrs.items()),
-                 key=dl.key or ctx["keys"]["default"], connections=dl.connections, spool_dir=dl.spool_dir or "",
+                 key=known_key(dl.key, src), connections=dl.connections, spool_dir=dl.spool_dir or "",
                  max_spool_gb=dl.max_spool_gb, min_free_gb=dl.min_free_gb, quota_safety=dl.quota_safety,
                  wait_for_quota=dl.wait_for_quota, memory_gb=dl.memory_gb)
         if src == "cds":
@@ -3854,5 +3951,9 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: bool = True, stdio: 
         else:
             show = path if open_browser is not False else False
         print("  Jobs keep running after you stop this server (Ctrl+C) or disconnect.", flush=True)
+    from .. import applog
+
+    app.on_startup(lambda: asyncio.create_task(applog.watch_loop()))
+    app.on_exception(lambda e: applog.log.error("interface error", exc_info=e))
     ui.run(host=host, port=port, title="SkySqueezer", show=show, reload=False, favicon=logo.PNG_DATA_URL, dark=True,
-           show_welcome_message=False, storage_secret=secrets.token_hex(16), uvicorn_logging_level="warning")
+           show_welcome_message=False, reconnect_timeout=30.0, storage_secret=secrets.token_hex(16), uvicorn_logging_level="warning")

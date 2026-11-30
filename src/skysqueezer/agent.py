@@ -33,7 +33,7 @@ def dumps(o) -> str:
 
 
 def main():
-    from . import service  # here, not at the top: the app imports dumps() without the download machinery
+    from . import applog, service  # here, not at the top: the app imports dumps() without the download machinery
 
     out = os.fdopen(os.dup(1), "w", buffering=1)
     sys.stdout = sys.stderr  # stray prints must not corrupt the protocol
@@ -52,7 +52,9 @@ def main():
             kw = dict(req.get("a") or {})
             if "emit" in fn.__code__.co_varnames[: fn.__code__.co_argcount]:
                 kw["emit"] = lambda ev: send({"id": rid, "ev": ev})
-            send({"id": rid, "ok": True, "r": fn(**kw)})
+            with applog.timed(req["m"]):
+                r = fn(**kw)
+            send({"id": rid, "ok": True, "r": r})
         except BaseException as e:  # noqa: BLE001 - reported to the caller
             send({"id": rid, "ok": False, "e": str(e) or type(e).__name__, "t": type(e).__name__})
 

@@ -808,6 +808,27 @@ This prevents the application from performing uncached metadata requests, making
 - API quota tracking is maintained locally and cannot automatically account for requests made by external applications.
 - The desktop application requires SSH access to remote servers. The remote environment requires Python 3.12 or newer, with `uv` used when available or `python3 -m venv` as a fallback.
 
+## Logs
+
+When something goes wrong, the app's log says what happened before. The app on your computer writes `app.log`; the server side of an SSH connection writes `agent.log` on that server. Both live in the `logs` folder of the data directory:
+
+| System | Folder |
+|---|---|
+| Linux | `~/.local/share/sks-dl/logs/` |
+| macOS | `~/.local/share/sks-dl/logs/` (or `$XDG_DATA_HOME/sks-dl/logs/`) |
+| Windows | `%USERPROFILE%\.local\share\sks-dl\logs\` |
+
+Older installs use `edh-dl` in place of `sks-dl`. The app prints the log's path when it starts.
+
+The log records:
+
+- errors, with their tracebacks;
+- requests to the backend that fail or take longer than 5 seconds;
+- pages that open and close, and why the app quit;
+- times the app was too busy to answer the browser.
+
+A hard crash writes every thread's stack to `app.crash.log`. To get that stack from an app that hangs, run `kill -USR1 <pid>` (Linux and macOS). No API keys or request contents are logged. Download jobs keep their own log, shown by `sks-dl log <job>` and in the job card.
+
 ---
 
 ## Credits and Acknowledgements

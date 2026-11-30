@@ -6,6 +6,7 @@ Both expose ``await call(method, **kwargs)`` with the functions of ``service`` a
 import asyncio
 import json
 
+from . import applog
 from .agent import dumps
 
 
@@ -29,7 +30,8 @@ class Local:
         if on_event and "emit" in fn.__code__.co_varnames[: fn.__code__.co_argcount]:
             kw["emit"] = lambda ev: loop.call_soon_threadsafe(on_event, json.loads(dumps(ev)))
         try:
-            r = await asyncio.to_thread(fn, **kw)
+            with applog.timed(method):
+                r = await asyncio.to_thread(fn, **kw)
         except Exception as e:  # noqa: BLE001
             raise BackendError(str(e) or type(e).__name__) from e
         return json.loads(dumps(r))
@@ -70,6 +72,9 @@ class Remote:
                     else:
                         fut.set_exception(BackendError(msg.get("e", "request failed")))
         finally:
+            if not self.closed:
+                applog.log.warning("%s: the connection to the server ended (%d requests pending)", self.name,
+                                   len(self._pending))
             self.closed = True
             for fut in self._pending.values():
                 if not fut.done():
@@ -87,7 +92,8 @@ class Remote:
             self._events[rid] = on_event
         try:
             self.proc.stdin.write(dumps({"id": rid, "m": method, "a": kw}) + "\n")
-            return await fut
+            with applog.timed(f"{self.name}: {method}"):
+                return await fut
         finally:
             self._events.pop(rid, None)
 

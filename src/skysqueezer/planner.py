@@ -399,7 +399,8 @@ def align_parts(plans: list[Plan]) -> str | None:
     timed = [p for p in plans if p.n_periods]
     if not timed:
         return None
-    axis = pd.DatetimeIndex(sorted(set().union(*(set(p.labels) for p in timed))))
+    # numpy, not Python sets: 80 years of hours are 700,000 labels per dataset
+    axis = pd.DatetimeIndex(np.unique(np.concatenate([p.labels.values for p in timed])))
     steps = [np.diff(p.labels.values).max() for p in timed if p.n_periods > 1]
     if steps and len(axis) > 1 and np.diff(axis.values).max() > max(steps):
         gap = int(np.argmax(np.diff(axis.values)))
@@ -409,8 +410,8 @@ def align_parts(plans: list[Plan]) -> str | None:
         p.axis_labels = axis
         if not p.n_periods:
             continue
-        k = int(axis.get_loc(p.labels[0]))
-        if k + p.n_periods > len(axis) or not (axis[k:k + p.n_periods] == p.labels).all():
+        k = int(np.searchsorted(axis.values, p.labels.values[0]))
+        if k + p.n_periods > len(axis) or not np.array_equal(axis.values[k:k + p.n_periods], p.labels.values):
             return (f"{p.spec.dataset} has a different time step than the other datasets: choose a common time "
                     f"step (e.g. daily) in Time")
         p.axis_offset = k

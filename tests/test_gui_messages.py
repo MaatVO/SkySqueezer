@@ -1,6 +1,11 @@
 """Wording helpers for failures and the disabled Launch button."""
 
-from skysqueezer.gui.messages import classify_error, dataset_error, display_version, launch_reason
+from skysqueezer.gui.messages import (
+    classify_error,
+    dataset_error,
+    display_version,
+    launch_reason,
+)
 
 
 def test_classify_error():
@@ -31,3 +36,16 @@ def test_display_version_hides_local_suffix():
     assert display_version("0.2.0+local") == "0.2.0"
     assert display_version("0.2.0+local", dev=True) == "0.2.0+local"
     assert display_version("1.0.0") == "1.0.0"
+
+
+def test_summary_sums_up_long_lists():
+    from skysqueezer.gui.app import levels_brief, names_brief, outputs_brief
+
+    vs = ["cp", "msl", "t2m", "tcwv", "tp", "u10", "v10", "d2m"]
+    assert outputs_brief(["t2m", "msl"]) == "t2m, msl"  # few: the names
+    assert outputs_brief([f"{v}_{s}" for v in vs for s in ("mean", "max")]) == "8 variables × mean, max"
+    assert outputs_brief(vs) == "8 variables"  # one statistic each: plain names
+    assert outputs_brief(["t2m_mean", "t2m_max", *vs[3:]]) == "6 variables · 7 outputs"  # different statistics
+    assert levels_brief([1000, 850, 500]) == "1000, 850, 500"
+    assert levels_brief([1000, 925, 850, 700, 600, 500, 400]) == "7 levels · 1000 … 400"
+    assert names_brief(vs) == "cp, msl, t2m and 5 more"
