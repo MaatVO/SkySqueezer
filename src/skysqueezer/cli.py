@@ -67,7 +67,7 @@ def main(argv=None):
     x = sub.add_parser("variables", help="list variables of a dataset (a few requests, cached)")
     x.add_argument("dataset"); x.add_argument("--collection", default="era5")
     x = sub.add_parser("plan", help="show what a job file would download"); x.add_argument("job_file")
-    x.add_argument("--sample", type=int, nargs="?", const=12, metavar="N",
+    x.add_argument("--sample", type=int, nargs="?", const=40, metavar="N",
                    help="measure sizes and speed on N real chunks of the job (USES N REQUESTS of your quota)")
     x.add_argument("--yes", action="store_true", help="do not ask before using quota")
     x = sub.add_parser("run", help="create a job from a job file and run it")
@@ -213,8 +213,8 @@ def main(argv=None):
             s = {k: v for k, v in r["summary"].items()
                  if k not in ("download_bytes_est", "output_bytes_uncompressed", "raw_bytes", "eta_s", "parts")}
             est = r["est"]
-            s["download"] = human_bytes(est["download"]) + ("" if est["download_measured"] else " (estimate)")
-            s["zarr_size"] = human_bytes(est["zarr"]) + ("" if est["zarr_measured"] else " (estimate)")
+            s["download"] = human_bytes(est["download"]) + (f" (±{max(1, round(200 * est['download_err']))}%)" if est.get("download_err") else "" if est["download_measured"] else " (estimate)")
+            s["zarr_size"] = human_bytes(est["zarr"]) + (f" (±{max(1, round(200 * est['zarr_err']))}%)" if est.get("zarr_err") else "" if est["zarr_measured"] else " (estimate)")
             s["uncompressed"] = human_bytes(est["raw"])
             _p(s)
             for part in r["parts"]:
@@ -235,8 +235,8 @@ def main(argv=None):
             r = asyncio.run(sample.run(plan, key.secret, RequestCounter(key.fingerprint), n=n))
             print(f"suggested connections: {r['suggested']}")
         est = sample.estimate(plan, sample.last_result(ds.url), spec.download.connections, chunking.compression_ratio(plan))
-        s["download"] = human_bytes(est["download"]) + ("" if est["download_measured"] else " (estimate)")
-        s["zarr_size"] = human_bytes(est["zarr"]) + ("" if est["zarr_measured"] else " (estimate)")
+        s["download"] = human_bytes(est["download"]) + (f" (±{max(1, round(200 * est['download_err']))}%)" if est.get("download_err") else "" if est["download_measured"] else " (estimate)")
+        s["zarr_size"] = human_bytes(est["zarr"]) + (f" (±{max(1, round(200 * est['zarr_err']))}%)" if est.get("zarr_err") else "" if est["zarr_measured"] else " (estimate)")
         s["uncompressed"] = human_bytes(est["raw"])
         if est["eta_s"]:
             s["time"] = human_duration(est["eta_s"])

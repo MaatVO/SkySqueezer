@@ -4,9 +4,10 @@ A chunk is the unit Zarr reads and decompresses. Good chunks are a few MB to a f
 decides which reads are cheap: long-in-time chunks make time series at a point cheap, wide-in-space chunks
 make maps at one date cheap. The download costs the same either way.
 
-The Icechunk repository is always written with the *staging* layout ("auto": one download unit of time per
-chunk), so every chunk is written exactly once and resuming is safe. Any other layout, and sharding, is
-applied to the exported Zarr in one local rechunking pass at the end.
+The download always writes the Icechunk repository in the *staging* layout ("auto": one download unit of time
+per chunk), so every chunk is written exactly once and resuming is safe. Any other layout, and sharding, is
+applied at the end in one local rechunking pass: to the kept repository (on a side branch, then ``main`` moves
+to it; see ``store.rechunk_repo``) and to the exported Zarr.
 """
 
 import math
@@ -94,6 +95,47 @@ def export_needs_rechunk(plan) -> bool:
     return any(chunk_shape(plan, vp, o.chunk_layout, o) != staging_shape(plan, vp) for vp in plan.vars)
 
 
+def units_rewrite_chunks(plans) -> bool:
+    """Whether a unit writes into a repository chunk an earlier unit already wrote. The staging chunks are counted
+    from the store's first period, the units from the source chunks: a period that starts inside a source chunk
+    makes the first unit short, and every later unit then straddles two chunks. Each chunk is then committed twice,
+    and the first version stays in the history until it is pruned."""
+    plans = plans if isinstance(plans, list) else [plans]
+    for p in plans:
+        units = [u for u in getattr(p, "units", [])[1:] if not getattr(u, "static", False) and hasattr(u, "k0")]
+        for vp in p.vars:
+            if vp.var.kind == "static":
+                continue
+            ct = staging_shape(p, vp)[0]
+            if ct > 1 and any((getattr(p, "axis_offset", 0) + u.k0) % ct for u in units):
+                return True
+    return False
+
+
+def disk_need(output, final: float, rechunk: bool, spool: float = 0.0, rewrite: bool = False) -> dict:
+    """Disk taken by the outputs, in bytes: ``final`` once the job is done, ``peak`` at its highest.
+
+    ``final`` is one copy of the data in the job's layout; the download layout is taken as the same size. The
+    download writes the Icechunk repository in the download layout (``spool``: raw chunks waiting to be
+    processed, at most; up to twice the data while units rewrite chunks, ``rewrite``, until the history is
+    pruned). Keeping Icechunk in another layout (``rechunk``) writes a second copy next to it,
+    verified before the first is freed (``prune_history``); a Zarr export is a further copy, made from the
+    repository. Zarr only: the repository is removed after the export."""
+    o = output
+    if o.target_mode == "extend":  # the new period only; a staged extension holds it twice until the merge
+        return {"final": final, "peak": 2 * final, "phases": []}
+    repo = final
+    phases = [("download", final * (2 if rewrite else 1) + spool)]
+    if o.keep_icechunk and rechunk:
+        phases.append(("rechunk", 2 * final))
+        repo = final if o.prune_history else 2 * final
+    if o.export_zarr:
+        phases.append(("export", repo + final))
+    out = (repo if o.keep_icechunk else 0) + (final if o.export_zarr else 0)
+    phase, peak = max(phases, key=lambda x: x[1])
+    return {"final": out, "peak": max(peak, out), "peak_phase": phase, "phases": phases}
+
+
 def shard_shape(plan, vp, chunks: tuple, output) -> tuple | None:
     """Shard shape (a multiple of the chunk shape) or None when sharding is off."""
     if not output.sharding:
@@ -175,7 +217,6 @@ def analyze(plan, vp=None) -> list[dict]:
     size = dict(zip(dims, shape))
     itemsize = 8 if plan.spec.output.dtype == "float64" else 4
     ratio = _compression_ratio(plan)
-    per_unit = max((u.k1 - u.k0 for u in plan.units if not u.static), default=1)
     rows = []
     for lay in LAYOUTS:
         ch = chunk_shape(plan, vp, lay, plan.spec.output)
@@ -185,7 +226,6 @@ def analyze(plan, vp=None) -> list[dict]:
         n_chunks = math.prod(counts.values())
         t_chunks = counts.get("valid_time", 1)
         space_chunks = math.prod(v for d, v in counts.items() if d in ("latitude", "longitude", "y", "x", "point"))
-        ct = c.get("valid_time", 1)
         rows.append({
             "layout": lay, "title": TITLES[lay], "blurb": BLURB[lay],
             "chunks": dict(c), "shape": dict(size),

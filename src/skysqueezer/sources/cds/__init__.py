@@ -4,7 +4,6 @@ The CDS API authenticates with a personal access token in the ``PRIVATE-TOKEN`` 
 profile checks a token without queueing anything and without any cost.
 """
 
-import os
 
 from ...paths import env
 

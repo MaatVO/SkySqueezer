@@ -105,17 +105,33 @@ Every request is reserved before it is sent. When this month's count for the key
 
 ## Sampling
 
-[sample.py](../src/skysqueezer/sample.py) is optional and costs real requests (12 by default, confirmed
-first). It downloads chunks the job itself will need, spread over the variables and the period:
+[sample.py](../src/skysqueezer/sample.py) is optional and costs real requests (40 by default, confirmed
+first). It downloads chunks the job itself will need:
 
-- the first 2 one at a time, then in parallel (up to 32 connections), to measure single-connection speed,
+- the first 2 one at a time, then in parallel (up to 18 connections), to measure single-connection speed,
   latency and where throughput stops growing;
-- the compressed size of a source chunk per variable, for the download size;
+- the compressed size of the source chunks per variable, for the download size;
 - the compression of **your** output encoding on the real values (cut, aggregated, rounded, encoded with your
   codec), for the Zarr size.
 
-The decoded samples stay in the cache, so the Zarr size is estimated again offline whenever the output settings
-change. The raw chunks are kept for 2 days: a job started in that time moves them into its spool instead of
-downloading them again.
+How a few chunks stand for thousands (checked against complete downloads of whole selections):
+
+- the chunks are spread over the selection's rows, columns, time chunks and levels by a low-discrepancy
+  sequence, each variable on its own places: chunk sizes vary mostly in space (deserts, tropics, poles, coasts);
+- a chunk the hub does not have counts as 0 bytes: Earth Data Hub stores no chunk that is entirely empty, and
+  ERA5-Land leaves out about half of its global chunks (open sea);
+- sizes are scaled by the cells a chunk really holds, not counted per chunk (a ratio estimator): chunks at the
+  grid's edge are mostly padding (ERA5's 721 rows leave a last row of chunks holding 1 real row of 60);
+- for land-only or sea-only fields (ERA5-Land, ocean waves, `sst`) the cells counted are the land (or sea)
+  cells, from a built-in 0.25° land mask ([landmask.py](../src/skysqueezer/landmask.py)); where the sampled
+  chunks are empty tells which.
+
+The spread between the sampled chunks gives a standard error; the UI shows `measured ±x%` with two standard
+errors, about a 95% range. Typical ranges with 40 chunks: ±2% (CMIP6), ±5% (ERA5, pressure levels),
+±10–15% (ERA5-Land and ocean waves). The number of requests is exact, not estimated.
+
+The sampled chunks stay in the cache as downloaded, so the Zarr size is estimated again offline whenever the
+output settings or the area change. The raw chunks are kept for 2 days: a job started in that time moves them
+into its spool instead of downloading them again.
 
 Without a sample, the plan estimates sizes from the dataset's metadata and a compression model.

@@ -6,10 +6,14 @@ run on your computer while the work and the files stay on the server.
 """
 
 import asyncio
+import copy
+import json
 import math
 import os
 import platform
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 from . import __version__, catalog, chunking, keys, projection, quota, runner, sample, sources, store
@@ -135,6 +139,10 @@ def cds_describe(dataset: str, key: str | None = None, refresh: bool = False) ->
 
     from .sources.cds.output import dataset_projection
 
+    if refresh:  # reloaded, e.g. after accepting a licence: the checks are made again
+        with _CDS_CHECKED_LOCK:
+            for k_ in [k_ for k_ in _CDS_CHECKED if k_.startswith(json.dumps(dataset) + "|")]:
+                del _CDS_CHECKED[k_]
     d = cds_catalog.describe(dataset, refresh)
     d["projection"] = dataset_projection(dataset)
     d["licences_missing"] = None
@@ -235,7 +243,7 @@ def _part_plans(s: JobSpec) -> list[Plan]:
             with _LOCK:
                 _DATASETS[info["url"]] = ds
             s.parts[i].dataset_url = info["url"]
-        plans.append(Plan(ps, ds))
+        plans.append(_cached_plan(ps, ds))
     return plans
 
 
@@ -257,18 +265,62 @@ def param_info(param_id: int) -> dict:
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "url": params.PAGE.format(id=int(param_id))}
 
 
+PLAN_CACHE_SIZE = 6  # plans kept in memory
+PLAN_CACHE_CHUNKS = 3_000_000  # and their chunk entries at most (about 160 bytes each); the newest is always kept
+_PLAN_CACHE: "OrderedDict[str, Plan]" = OrderedDict()
+_PLAN_BUSY: dict[str, threading.Lock] = {}  # one build per selection: a second caller waits and reuses it
+
+
+def _without_output(s: JobSpec) -> dict:
+    """What a plan is built from: the spec without the output's layout, encoding and place, which only the views
+    computed from the plan use (``chunking``, ``structure``, estimates). The memory limit groups the tiles."""
+    d = s.to_dict()
+    d.pop("output", None)
+    d["download"] = {"memory_gb": s.download.memory_gb}
+    return d
+
+
+def _cached_plan(s: JobSpec, ds) -> Plan:
+    """``Plan(s, ds)``, built once for a selection: choosing a chunk layout, an encoding or a format, or coming
+    back to an earlier selection, reuses it (a long global selection takes tens of seconds to plan). Each caller
+    gets its own shallow copy carrying its own spec; the chunk tables are shared and only read."""
+    key = json.dumps([id(ds), _without_output(s)], sort_keys=True, default=str)
+    with _LOCK:
+        busy = _PLAN_BUSY.setdefault(key, threading.Lock())
+    with busy:
+        with _LOCK:
+            p = _PLAN_CACHE.get(key)
+            if p is not None:
+                _PLAN_CACHE.move_to_end(key)
+        if p is None:
+            p = Plan(s, ds)
+            with _LOCK:
+                _PLAN_CACHE[key] = p
+                while len(_PLAN_CACHE) > 1 and (len(_PLAN_CACHE) > PLAN_CACHE_SIZE or sum(
+                        x.n_requests for x in _PLAN_CACHE.values()) > PLAN_CACHE_CHUNKS):
+                    old, _ = _PLAN_CACHE.popitem(last=False)
+                    _PLAN_BUSY.pop(old, None)
+    q = copy.copy(p)
+    q.spec = s
+    q.warnings = list(p.warnings)
+    return q
+
+
 def _plan(spec: dict) -> Plan:
     s = JobSpec.from_dict(spec)
     ds = _DATASETS.get(s.dataset_url or "")
     if ds is None:
         raise PlanError("the dataset is not loaded: reload it")
-    return Plan(s, ds)
+    return _cached_plan(s, ds)
 
 
 # ------------------------------------------------------------------ plan, sample
 
 CDS_SHAPES_CHECKED = 12  # costing calls per plan at most (one per distinct request size)
 _CDS_COSTS_LOCK = threading.Lock()  # plans run in worker threads
+CDS_CHECKED_TTL = 600  # s: a plan's costing and licence check is reused this long while the output is changed
+_CDS_CHECKED_LOCK = threading.Lock()
+_CDS_CHECKED: "OrderedDict[str, tuple]" = OrderedDict()  # dataset|selection|key -> (time, plan and its checks)
 _CDS_COSTS: dict[tuple[str, str], dict] = {}  # (dataset, request hash) -> costing answer: the form plans often
 
 
@@ -290,6 +342,14 @@ def cds_plan(spec: dict, follow: bool = False) -> dict:
         p = CdsPlan(s, desc, table, limit=default_limit(s.dataset, limits))
     except (PlanError, ValueError, KeyError) as e:
         return {"ok": False, "error": str(e)}
+    ck = f"{json.dumps(s.dataset)}|{json.dumps(_without_output(s), sort_keys=True, default=str)}|{s.download.key}"
+    with _CDS_CHECKED_LOCK:
+        hit = _CDS_CHECKED.get(ck)
+    if hit and time.monotonic() - hit[0] < CDS_CHECKED_TTL:  # only the output changed: no CDS calls
+        p0, res = hit[1]
+        q = copy.copy(p0)
+        q.spec = s
+        return {**res, **_cds_layout(q, follow)}
     k = _key(s.download.key, sources.CDS)
     checked, missing, note, key_refused = False, None, None, False
 
@@ -330,10 +390,24 @@ def cds_plan(spec: dict, follow: bool = False) -> dict:
         if any(d["id"] == ts for d in cds_catalog.datasets()):
             alt = {"dataset": ts, "requests": len(s.area.points),
                    "note": "time series for points come from a faster archive: one request per point"}
-    return {"ok": True, "summary": p.summary(), "requests": [r.to_dict() for r in p.requests[:500]],
-            "invalid": p.invalid(), "licences_missing": missing, "checked": checked, "note": note,
-            "key_refused": key_refused,
-            "alternative": alt, **_cds_layout(p, follow)}
+    res = {"ok": True, "summary": p.summary(), "requests": [r.to_dict() for r in p.requests[:500]],
+           "invalid": p.invalid(), "licences_missing": missing, "checked": checked, "note": note,
+           "key_refused": key_refused, "alternative": alt}
+    if (checked and not missing) or k is None:  # a refusal, a missing licence or an error is asked again
+        with _CDS_CHECKED_LOCK:
+            _CDS_CHECKED[ck] = (time.monotonic(), (p, res))
+            while len(_CDS_CHECKED) > 32:
+                _CDS_CHECKED.popitem(last=False)
+    return {**res, **_cds_layout(p, follow)}
+
+
+def _disk(plans, final: float, download: float) -> dict:
+    """Disk the outputs take in the output folder, at the end and at the highest (``chunking.disk_need``)."""
+    plans = plans if isinstance(plans, list) else [plans]
+    s = plans[0].spec
+    spool = 0.0 if s.download.spool_dir else min(s.download.max_spool_gb * 1e9, download or 0.0)
+    return chunking.disk_need(s.output, final, any(chunking.export_needs_rechunk(p) for p in plans), spool,
+                              rewrite=chunking.units_rewrite_chunks(plans))
 
 
 def _shards(p) -> dict | None:
@@ -367,7 +441,8 @@ def _cds_layout(p, follow: bool) -> dict:
     struct = structure.describe(out, ratio)
     struct["notes"] = out.preview_notes
     return {"rec": list(rec), "layout": out.spec.output.chunk_layout, "rows": chunking.analyze(out),
-            "shards": _shards(out), "struct": struct}
+            "shards": _shards(out), "struct": struct,
+            "disk": _disk(out, struct["disk"], p.summary().get("download_bytes_est") or 0)}
 
 
 def _merge_struct(structs: list[dict]) -> dict:
@@ -422,6 +497,7 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
     return {"ok": True, "summary": combined_summary(plans), "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p0), "est": _merge_est(ests), "shards": _shards(p0),
             "struct": _merge_struct(structs),
+            "disk": _disk(plans, sum(e["zarr"] for e in ests), sum(e["download"] for e in ests)),
             "paths": {"zarr": str(s.zarr_path) if o.export_zarr else None,
                       "icechunk": str(s.icechunk_path) if o.keep_icechunk else None},
             "n_requests": n_requests, "sample": smp0,
@@ -461,6 +537,7 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
     return {"ok": True, "summary": p.summary(), "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p), "est": est, "shards": shards,
             "struct": structure.describe(p, chunking.compression_ratio(p), est.get("ratios")),
+            "disk": _disk(p, est["zarr"], est["download"]),
             "paths": {"zarr": str(p.spec.zarr_path) if o.export_zarr else None,
                       "icechunk": str(p.spec.icechunk_path) if o.keep_icechunk else None},
             "n_requests": p.n_requests, "sample": smp,

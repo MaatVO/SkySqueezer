@@ -25,7 +25,6 @@ with a ``manifest.json``.
 """
 
 import asyncio
-import json
 import os
 import shutil
 import signal
@@ -46,7 +45,7 @@ from ...util import human_bytes, read_json, write_json_atomic
 from .. import CDS
 from ...planner import PlanError
 from . import catalog, grib, netcdf
-from .client import (AuthError, BadRequest, CDSClient, CDSError, JobFailed, NoSuchJob, ResultsExpired,
+from .client import (AuthError, BadRequest, CDSClient, CDSError, JobFailed, ResultsExpired,
                      Throttled, canonical, is_throttle)
 from .output import CdsOutput, Timeline
 from .planner import CdsPlan, default_limit, fit_costs
@@ -243,7 +242,7 @@ class CdsEngine(Engine):
             elif self.nc:
                 return self._convert_nc()
             else:
-                self._finish()
+                return self._finish()
             return "completed"
         except Exception as e:  # noqa: BLE001
             self.log.exception(f"job failed: {e}")
@@ -360,6 +359,7 @@ class CdsEngine(Engine):
         spec = self.spec
         led = self.ledger
         loop = asyncio.get_running_loop()
+        self.spec.make_spool(self.job_id, self.dir)  # marked: only this folder is deleted as the spool
         self.spool_dir().mkdir(parents=True, exist_ok=True)
         if self.files_only:
             self.files_dir().mkdir(parents=True, exist_ok=True)
@@ -980,8 +980,7 @@ class CdsEngine(Engine):
             if e.get("file"):
                 Path(e["file"]).unlink(missing_ok=True)
                 led.set(e, state="done", file=None)
-        self._finish()
-        return "completed"
+        return self._finish()
 
     def _keep_files(self, why: str) -> str:
         """The files are not a grid one store can hold: keep them as the CDS delivered them."""

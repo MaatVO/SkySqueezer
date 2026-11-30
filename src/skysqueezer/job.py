@@ -18,6 +18,24 @@ FREQS = {
     "year": "yearly",
 }
 STATS = ("mean", "min", "max", "sum", "first")
+SPOOL_MARK = ".sks-spool"  # in a job's spool folder: the job id, so only that folder is ever deleted as its spool
+
+
+def _spool_owned(p: Path, job_id: str, job_dir: Path | None) -> bool:
+    """Whether ``p`` may be deleted as the spool of ``job_id``."""
+    from .paths import shared_jobs_dir
+
+    if p.is_symlink() or not p.is_dir():
+        return False
+    if job_dir is not None and p == Path(job_dir) / "spool":  # the old place, inside the job folder
+        return True
+    mark = p / SPOOL_MARK
+    if mark.is_file() and not mark.is_symlink():
+        try:
+            return mark.read_text().strip() == job_id
+        except OSError:
+            return False
+    return shared_jobs_dir() is None  # a private jobs folder: an older spool, made before the mark existed
 COMPRESSORS = {
     "blosc-zstd": "Blosc + Zstandard (default: good ratio, fast)",
     "blosc-lz4": "Blosc + LZ4 (fastest, larger files)",
@@ -86,6 +104,9 @@ class OutputSpec:
     shard_time: int | None = None  # chunks per shard along time (when not automatic)
     shard_space: int | None = None  # chunks per shard along each spatial dimension
     consolidated: bool = True  # write consolidated metadata in the exported Zarr
+    # after rechunking the kept Icechunk repository into the layout above: drop the download-layout copy and the
+    # per-unit commit history it lives in (otherwise the repository holds the data twice)
+    prune_history: bool = True
     extra_attrs: dict = field(default_factory=dict)  # added to the global attributes
     target_mode: str = "create"  # "create" or "extend"
     target_store: str | None = None  # path to existing .icechunk (or companion .zarr)
@@ -230,14 +251,29 @@ class JobSpec:
         d = self.download.spool_dir
         if d:
             return Path(d).expanduser() / job_id
-        if job_dir is not None and (Path(job_dir) / "spool").is_dir():
-            return Path(job_dir) / "spool"
+        legacy = Path(job_dir) / "spool" if job_dir is not None else None
+        if legacy is not None and legacy.is_dir() and not legacy.is_symlink():
+            return legacy
         return self.output_dir / "tmp" / job_id
 
+    def make_spool(self, job_id: str, job_dir: Path | None = None) -> Path:
+        """Create the spool folder and mark it as this job's (see ``remove_spool``)."""
+        p = self.spool_path(job_id, job_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        mark = p / SPOOL_MARK
+        if not mark.is_file() and not mark.is_symlink():
+            mark.write_text(job_id)
+        return p
+
     def remove_spool(self, job_id: str, job_dir: Path | None = None) -> None:
-        """Delete the job's temporary chunks, and the default ``tmp/`` folder once no other job uses it."""
-        shutil.rmtree(self.spool_path(job_id, job_dir), ignore_errors=True)
-        shutil.rmtree(self.spool_path(job_id), ignore_errors=True)
+        """Delete the job's temporary chunks, and the default ``tmp/`` folder once no other job uses it.
+
+        The spool's place comes from job.json, which in a shared jobs folder any group member can edit (and the job
+        id is the job folder's name, also theirs to choose): there, only a folder this job marked as its spool
+        (``make_spool``), or the old spool inside the job folder, is deleted."""
+        for p in {self.spool_path(job_id, job_dir), self.spool_path(job_id)}:
+            if _spool_owned(p, job_id, job_dir):
+                shutil.rmtree(p, ignore_errors=True)
         if not self.download.spool_dir:
             try:
                 (self.output_dir / "tmp").rmdir()  # only succeeds when empty

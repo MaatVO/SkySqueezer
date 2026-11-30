@@ -102,20 +102,39 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
                  "Store has every Copernicus dataset, but each request waits in a queue: the app packs your "
                  "selection into as few requests as the CDS allows."},
         {"el": ".edh-tour-dataset", "click": NEW, "open": ".edh-tour-dataset", "title": "1 · Dataset",
-         "body": "Pick a collection and a dataset. Its variables, levels, grid and time span load from Earth Data "
-                 "Hub."},
+         "body": "Pick a collection and a dataset. Its variables, levels, grid and time span load from the source. "
+                 "On the Climate Data Store you also accept the dataset's licence and pick its options here."},
+        {"el": ".edh-tour-combine", "click": NEW, "open": ".edh-tour-dataset", "optional": True,
+         "title": "Several datasets, one store",
+         "body": "On Earth Data Hub, add other datasets to download into the same store, e.g. ERA5 pressure levels "
+                 "next to single levels. Only datasets on the same grid (projection, domain and resolution) can "
+                 "share a store: the others are flagged and the job cannot be launched with them."},
         {"el": ".edh-tour-variables", "click": NEW, "open": ".edh-tour-variables", "title": "2 · Variables and levels",
-         "body": "Tick the variables you need. On pressure-level datasets, choose the levels too: each one adds "
+         "body": "Tick the variables you need. With several datasets, one table lists them all, with a "
+                 "<b>Dataset</b> column; a name found in two datasets gets the dataset as suffix "
+                 "(<code>z_pressure_levels</code>). On pressure-level datasets, choose the levels too: each one adds "
                  "requests."},
         {"el": ".edh-tour-time", "click": NEW, "open": ".edh-tour-time", "title": "3 · Time",
          "body": "First and last day, and the hours. Keep every hour as stored, or aggregate into steps of N hours, "
-                 "days, months or years, with statistics per variable (mean, min, max, sum)."},
+                 "days, months or years, with statistics per variable (mean, min, max, sum). With several datasets "
+                 "the period and step on top are common, and each dataset has its own block below: its own first "
+                 "and last day, its statistics, and a warning when the period goes beyond its data. Outside its "
+                 "own period a dataset is left empty in the store."},
         {"el": ".edh-tour-area", "click": NEW, "open": ".edh-tour-area", "title": "4 · Area",
-         "body": "The whole globe, a box (type it, use a preset or draw it on the map) or a list of points. Boxes "
-                 "may cross the 180° meridian."},
+         "body": "The whole globe, a box (type it, use a preset or draw it on the map) or a list of points. The map "
+                 "is drawn in the dataset's own projection, so a Lambert grid such as CERRA's shows its real "
+                 "domain. Boxes may cross the 180° meridian."},
         {"el": ".edh-tour-output", "click": NEW, "open": ".edh-tour-output", "title": "5 · Output",
-         "body": "Where the data goes and in which format: Icechunk, Zarr v3, or both. You can also extend an "
-                 "existing Icechunk store in time. For Zarr, compare chunk layouts and choose the compression."},
+         "body": "Where the data goes and in which format: Icechunk, Zarr v3, or both. The strip on top shows the "
+                 "way the data takes, from the download to the files you keep. The check button tells whether jobs "
+                 "can write to the folder, e.g. a NAS mounted on the server. You can also extend an existing "
+                 "Icechunk store in time."},
+        {"el": ".edh-tour-structure", "click": NEW, "open": ".edh-tour-output", "optional": True,
+         "title": "Structure, chunks and encoding",
+         "body": "The store you will get, updated live: arrays, sizes and files. Compare chunk layouts (★ is the "
+                 "recommended one) and choose the compression and sharding. They apply to every output, the kept "
+                 "Icechunk repository too: it downloads in the source's chunks, then is rechunked at the end and, "
+                 "by default, the download copy is freed."},
         {"el": ".edh-tour-summary", "click": NEW, "title": "Know the cost first",
          "body": "The summary follows every change: requests, download size, output size and the share of your "
                  "monthly quota. Nothing is downloaded yet."},
@@ -131,8 +150,12 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
                  "<b>Download job.json</b> saves the setup for <code>sks-dl run</code> on the command line."},
         {"el": ".edh-tour-jobs", "click": ".edh-tour-tab-jobs", "title": "Follow your jobs",
          "body": "Progress and time left for every job. Pause, resume or cancel, change connections, read the log, "
-                 "or clone the setup. An interrupted job resumes from its last committed unit, without downloading "
-                 "again."},
+                 "look at the store's <b>Structure</b>, or clone the setup. An interrupted job resumes from its last "
+                 "committed unit, without downloading again."},
+        {"el": ".edh-tour-jobs-folder", "click": ".edh-tour-tab-jobs", "optional": True, "title": "Share jobs",
+         "body": "Point colleagues on this server at the same <b>Jobs folder</b> to see each other's jobs, with who "
+                 "started them and who runs them. When a key runs out of requests, <b>Take over</b> pauses the job "
+                 "and continues it with one of your keys, from where it stopped."},
         {"click": NEW, "title": "You are ready",
          "body": f"Set up your first job in <b>New job</b>. {replay_hint}", "next": "Finish"},
     ]
@@ -141,8 +164,8 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
 # ------------------------------------------------------------------ welcome
 
 ROUTE = (("Connect", "to your server over SSH, or use this computer"),
-         ("API key", "add your Earth Data Hub key"),
-         ("Choose the data", "dataset, variables, time, area and output"),
+         ("API key", "add your Earth Data Hub or Climate Data Store key"),
+         ("Choose the data", "one or more datasets, variables, time, area and output"),
          ("Check the cost", "requests, sizes and quota, before anything starts"),
          ("Download", "launch the job, then follow it in Jobs"))
 

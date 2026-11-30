@@ -11,13 +11,12 @@ import json
 import math
 import re
 import secrets
+import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
-from fastapi import Request
-from fastapi.responses import PlainTextResponse, RedirectResponse
-from nicegui import app, run, ui
-from starlette.middleware.base import BaseHTTPMiddleware
+from nicegui import app, background_tasks, ui
 
 from .. import __version__, chunking
 from ..projection import box_outline
@@ -97,6 +96,9 @@ def job_error_text(error: str) -> str:
     """The problem and the way out for failures we can name; anything else is shown as it is, never guessed at.
     The raw text is always in the job's log."""
     low = error.lower()
+    if "not enough free disk space to" in low:  # checked before a step: the message says how much
+        msg = error.split(": ", 1)[1] if error.startswith("Fatal: ") else error
+        return f"{msg[0].upper()}{msg[1:]}. Free some space, then Resume."
     if "no space left" in low or "errno 28" in low or "gb free on disk" in low:
         m = re.search(r"'(/[^']+)'|cannot write (/\S+):", error)
         where = f" at {Path(m[1] or m[2]).parent}" if m else ""
@@ -254,8 +256,8 @@ def activity_rows(a: dict) -> list[dict]:
         total, done = ex.get("total"), ex.get("done") or 0
         frac = done / total if total else None
         took = _seconds(ex.get("since"))
-        rows.append({"icon": "output", "title": "Exporting to Zarr",
-                     "detail": (f"{done:,}/{total:,} objects" if total else "preparing") +
+        rows.append({"icon": "output", "title": ex.get("title") or "Exporting to Zarr",
+                     "detail": (f"{done:,}/{total:,} {ex.get('unit') or 'objects'}" if total else "preparing") +
                                (f" · {human_duration(took)} so far" if took and took >= 60 else "") +
                                f" · {ex.get('path', '')}",
                      "frac": frac, "right": f"{100 * frac:.0f}%" if frac is not None else ""})
@@ -321,7 +323,9 @@ def open_snippet(path: str) -> str:
             "repo = icechunk.Repository.open(storage)\n"
             'ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False)')
 
-SAMPLE_REQUESTS = 12  # requests of one "measure on a sample" (service.sample.DEFAULT_REQUESTS)
+PLAN_CACHE_SIZE = 48  # plans the form keeps: going back to an earlier choice shows its plan at once
+PLAN_CACHE_TTL = 300  # s: quota use and the CDS checks are read again after this
+SAMPLE_REQUESTS = 20  # requests of one "measure on a sample" (service.sample.DEFAULT_REQUESTS)
 PRESETS = {
     "Europe": (-25.0, 34.0, 45.0, 72.0),
     "Italy": (6.5, 35.5, 18.6, 47.1),
@@ -518,17 +522,27 @@ def with_tip(field, text: str):
     return field
 
 
-def kpi(label: str, value: str, sub: str = "", cls: str = ""):
+def kpi(label: str, value: str, sub: str = "", cls: str = "", help: str = ""):
     with ui.column().classes("edh-kpi gap-0"):
-        ui.label(label).classes("edh-kpi-label")
+        if help:
+            with ui.row().classes("items-center gap-1 no-wrap"):
+                ui.label(label).classes("edh-kpi-label")
+                tip(help)
+        else:
+            ui.label(label).classes("edh-kpi-label")
         ui.label(value).classes(f"edh-kpi-value {cls}")
         if sub:
             ui.label(sub).classes("edh-muted text-caption")
 
 
-def kv(k, v, cls=""):
+def kv(k, v, cls="", help: str = ""):
     with ui.row().classes("w-full justify-between no-wrap gap-3"):
-        ui.label(k).classes("edh-muted")
+        if help:
+            with ui.row().classes("items-center gap-1 no-wrap"):
+                ui.label(k).classes("edh-muted")
+                tip(help)
+        else:
+            ui.label(k).classes("edh-muted")
         ui.label(v).classes(f"text-right {cls}")
 
 
@@ -539,8 +553,50 @@ LEGEND = ('<div class="st-legend"><span class="st-sw st-sw-chunk"></span>one chu
           '<span class="st-sw st-sw-grid"></span>chunks<span class="st-sw st-sw-shard"></span>shards</div>')
 
 
+HELP_STORE = ("Size of the output on disk, after compression (Blosc + Zstandard by default). Uncompressed is the "
+              "same data at 4 bytes a value (8 for float64): about the memory it takes if loaded all at once in "
+              "xarray. Hourly ERA5 compresses to about a fifth; daily or monthly statistics to about half, unless "
+              "bit-rounded. 'measured' after Measure on a sample, otherwise estimated. Zarr + Icechunk keeps two "
+              "copies, so it counts twice; so does an Icechunk store rechunked without freeing the download copy. "
+              "Peak: the most the job needs free in the output folder while it runs. Icechunk is written in the "
+              "download's chunks, then rechunked into a second copy, verified before the first is freed; a Zarr "
+              "export is another copy, written before the Icechunk store is removed (Zarr only). The temporary "
+              "chunks count too, unless they go to a separate temporary directory.")
+PEAK_PHASE = {"download": "while downloading", "rechunk": "while rechunking", "export": "while exporting to Zarr"}
+
+
+def plus_minus(err: float | None) -> str:
+    """`` ±6%``: two standard errors of a sampled estimate (about 95% sure), empty when not measured."""
+    return f" ±{max(1, round(200 * err))}%" if err else ""
+
+
+def store_sub(disk: dict | None, measured: bool, raw: float, err: float | None = None) -> str:
+    """The caption under the store size: estimated or measured, uncompressed size, and the peak when higher."""
+    sub = ("measured" + plus_minus(err) if measured else "estimate") + f" · {human_bytes(raw)} uncompressed"
+    if disk and disk["peak"] > disk["final"] * 1.05:
+        sub += f" · peak ≈ {human_bytes(disk['peak'])} {PEAK_PHASE.get(disk.get('peak_phase'), '')}".rstrip()
+    return sub
+HELP_DOWNLOAD_EDH = ("Compressed bytes fetched from Earth Data Hub. Usually more than the size on disk: the hub sends "
+                     "whole chunks, which cover more area and time than your selection, and the extra is cut away "
+                     "after the download. 'measured ±x%' after Measure on a sample: the chunks it fetched, spread over "
+                     "your selection, stand for the rest, and the true size is very likely (about 95%) within the "
+                     "range shown.")
+HELP_REQUESTS_EDH = ("Requests to Earth Data Hub, one per source chunk. They count against the key's monthly quota; "
+                     "the ring is the share of what is left this month.")
+HELP_STEPS = ("Values along the output's time axis: hours as stored, or days, months… when aggregated. Commits: the "
+              "pieces of work saved one at a time; a stopped job resumes after the last commit.")
+HELP_ETA = ("Download time at the speed measured with the chosen connections. Needs Measure on a sample (uses a "
+            "few requests). Waiting for monthly quota resets is not included.")
+HELP_GRID = "Latitude × longitude points of the output (or the number of points), per time step and level."
+HELP_CHUNKS = "How each output array is split into pieces on disk; compare the layouts in Output → Storage layout."
+HELP_FIELDS = ("One field is one variable at one level at one time step: the unit the Climate Data Store counts a "
+               "request's cost in.")
+HELP_DOWNLOAD_CDS = ("Size of the files the Climate Data Store delivers (GRIB packs about 16 bits a value). Before "
+                     "the first file arrives it is estimated.")
+
+
 def structure_badges(d: dict):
-    ui.label(" · ".join((_n(len(d["data"]), "variable"), f"{human_bytes(d['raw'])} raw",
+    ui.label(" · ".join((_n(len(d["data"]), "variable"), f"{human_bytes(d['raw'])} uncompressed",
                          f"{'' if d.get('measured') else '≈ '}{human_bytes(d['disk'])} on disk",
                          _n(d["files"], "file")))).classes("edh-muted text-caption")
 
@@ -615,7 +671,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         "lossless": True, "keepbits": 13,
         "chunk_layout": None,  # None = follow the recommendation
         "chunk_time": None, "chunk_lat": None, "chunk_lon": None, "chunk_points": None,
-        "dtype": "float32", "compressor": "blosc-zstd", "clevel": 5, "shuffle": "shuffle", "sharding": False,
+        "dtype": "float32", "compressor": "blosc-zstd", "clevel": 5, "shuffle": "shuffle", "sharding": False, "prune_history": True,
         "shard_auto": True, "shard_time": 1, "shard_space": 4, "extra_attrs": "",
         "key": None, "connections": 8, "spool_dir": "", "max_spool_gb": 20.0, "min_free_gb": 10.0,
         "quota_safety": 0.9, "wait_for_quota": True, "memory_gb": 16.0,
@@ -629,6 +685,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
     }
     ctx = {"dss": {}, "xinfo": {}, "xerr": {},
            "keys": {"default": None, "keys": []}, "plan_seq": 0, "ds": None, "info": None, "plan": None, "plan_task": None, "rec": ("auto", ""),
+           "plan_cache": OrderedDict(),  # (spec, connections, follow) -> (time, plan): see cached_plan
            "thumbs": {}, "thumbs_asked": set(),  # thumbs: collection -> dataset id -> image URL
            # per source: the collection and dataset last chosen, and the key
            "sel": {"edh": ("era5", "era5-single-levels-atmosphere"), "cds": ("Reanalysis", "reanalysis-era5-single-levels")},
@@ -832,7 +889,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                             cds_box = ui.column().classes("w-full gap-3")  # CDS: tier, licences, dataset options
                             cds_box.set_visibility(False)
                             # more datasets into the same store (Earth Data Hub, same grid)
-                            with ui.column().classes("w-full gap-2 pt-3 mt-1 border-t border-white/10") as combine_row:
+                            with ui.column().classes("w-full gap-2 pt-3 mt-1 border-t border-white/10 edh-tour-combine") as combine_row:
                                 with ui.row().classes("items-center gap-1 no-wrap"):
                                     ui.label("Combine with other datasets").classes("text-body2 text-weight-medium")
                                     tip("Add datasets to download into the same store as this one, e.g. ERA5 pressure "
@@ -1010,10 +1067,11 @@ def build_page(be, local: bool = False, embedded: bool = False):
                             ui.input("Name").bind_value(f, "name").classes("w-64")
                             fmt_select = with_tip(ui.select({"zarr": "Zarr", "both": "Zarr + Icechunk", "icechunk": "Icechunk only"},
                                                label="Format").bind_value(f, "out_format").classes("w-48"),
-                                     "Downloads are written to an Icechunk repository first: it makes jobs "
-                                     "resumable. Zarr: export a plain Zarr v3 at the end and delete the repository. "
-                                     "Zarr + Icechunk: keep both (the repository has the commit history). Icechunk "
-                                     "only: skip the export.")
+                                     "Downloads are written to an Icechunk repository first, in the download's own "
+                                     "chunks: it makes jobs resumable. The chunk layout and sharding chosen below "
+                                     "are applied at the end. Zarr: export a plain Zarr v3 and delete the "
+                                     "repository. Zarr + Icechunk: keep both, in the same layout. Icechunk only: "
+                                     "the repository is rechunked in place, no export.")
 
                         with ui.column().classes("w-full gap-3") as extend_store_box:
                             with ui.row().classes("w-full items-center gap-3 no-wrap max-md:flex-wrap"):
@@ -1035,7 +1093,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                         out_paths = ui.label().classes("edh-mono text-caption edh-muted")
 
                         # -- dataset structure: drawing + tree, updated live
-                        with ui.column().classes("w-full gap-3 edh-struct") as struct_box:
+                        with ui.column().classes("w-full gap-3 edh-struct edh-tour-structure") as struct_box:
                             with ui.row().classes("w-full items-center justify-between gap-3"):
                                 ui.label("Dataset structure").classes("edh-subtitle")
                                 struct_kpis = ui.row().classes("items-center gap-2")
@@ -1045,7 +1103,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                 struct_view = ui.column().classes("w-full")
 
                                 # -- layout picker
-                                with ui.row().classes("w-full items-center gap-3 pt-2") as layout_row:
+                                with ui.row().classes("w-full items-center gap-3 pt-2"):
                                     ui.label("Chunk layout").classes("text-body2 text-weight-medium")
                                     layout_toggle = ui.toggle({}, on_change=lambda e: pick_layout(e.value)).props(
                                         "no-caps unelevated toggle-color=primary").classes("edh-toggle")
@@ -1057,15 +1115,13 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                     ui.number("Longitudes", min=1).bind_value(f, "chunk_lon").classes("w-36")
                                     ui.number("Points", min=1).bind_value(f, "chunk_points").classes("w-36")
                                 custom_row.bind_visibility_from(f, "chunk_layout", lambda v: v == "custom")
-                                with ui.expansion("Compare layouts").classes("w-full edh-expansion") as cmp_exp:
+                                with ui.expansion("Compare layouts").classes("w-full edh-expansion"):
                                     compare = ui.column().classes("w-full")
-                                layout_row.bind_visibility_from(f, "out_format", lambda v: v != "icechunk")
-                                cmp_exp.bind_visibility_from(f, "out_format", lambda v: v != "icechunk")
                             struct_body.set_visibility(False)
 
                         # -- zarr encoding
                         with ui.column().classes("w-full gap-3") as enc_box:
-                            ui.label("Zarr encoding").classes("edh-subtitle pt-3")
+                            ui.label("Encoding").classes("edh-subtitle pt-3")
                             with ui.row().classes("w-full items-center gap-4"):
                                 with ui.row().classes("items-center gap-1 no-wrap"):
                                     ui.switch("Lossless").bind_value(f, "lossless")
@@ -1101,7 +1157,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                     ui.switch("Sharding").bind_value(f, "sharding")
                                     tip("Stores many chunks inside one file (a shard). Fewer files on disk, same "
                                         "read granularity. Useful above ~20,000 chunk files. Needs Zarr v3 readers "
-                                        "(zarr-python ≥ 3, xarray ≥ 2024.10).")
+                                        "(zarr-python ≥ 3, xarray ≥ 2024.10). Applied with the chunk layout, at "
+                                        "the end, to every output.")
                                 with ui.row().classes("items-center gap-1 no-wrap") as shard_auto_row:
                                     ui.switch("Auto size (about 512 MB a shard)").bind_value(f, "shard_auto")
                                 shard_auto_row.bind_visibility_from(f, "sharding")
@@ -1110,11 +1167,19 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                     ui.number("Chunks/shard: lat, lon", min=1, step=1).bind_value(f, "shard_space").classes("w-44")
                                 shard_custom.bind_visibility_from(f, "sharding", lambda v: v and not f["shard_auto"])
                                 shard_hint = ui.label().classes("edh-muted text-caption")
+                            with ui.row().classes("items-center gap-1 no-wrap") as prune_row:
+                                ui.switch("Free the download copy after rechunking").bind_value(
+                                    f, "prune_history").on_value_change(lambda _: render_flow())
+                                tip("The Icechunk repository is written in the download's chunks, then rechunked "
+                                    "into the layout above (only when it differs). On: once the rechunked copy is "
+                                    "verified, the first copy and the per-unit commit history are removed, about "
+                                    "half the disk. Off: the repository keeps both, with every commit.")
+                            prune_row.bind_visibility_from(f, "out_format", lambda v: v != "zarr")
                             with_hint(ui.textarea("Extra global attributes", placeholder="project = MY-PROJECT\n"
                                                   "contact = name@example.org").bind_value(f, "extra_attrs")
                                       .props("rows=2").classes("w-full"),
                                       "one key = value per line, added to the dataset's global attributes")
-                        enc_box.bind_visibility_from(f, "out_format", lambda v: v != "icechunk" and not ctx.get("files_only"))
+                        enc_box.bind_visibility_from(f, "out_format", lambda v: not ctx.get("files_only"))
 
                 # ---------- summary (sticky)
                 with ui.card().classes("edh-card edh-summary edh-tour-summary w-[26rem] max-lg:w-full sticky shrink-0 "
@@ -1182,7 +1247,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
 
                 # narrow screens: the Summary comes last, thousands of pixels down. This bar keeps the cost in view and
                 # jumps there; it hides itself while the Summary is on screen.
-                with ui.row().classes("edh-mobile-bar items-center justify-between gap-3 no-wrap lg:hidden") as mobile_bar:
+                with ui.row().classes("edh-mobile-bar items-center justify-between gap-3 no-wrap lg:hidden"):
                     plan_bar_text = ui.label("Select variables to see the plan").classes("edh-bar-text").props("role=status")
                     ui.button("Review and launch", on_click=lambda: ui.run_javascript(
                         "document.querySelector('.edh-summary').scrollIntoView({behavior: 'smooth', block: 'start'})")
@@ -1199,7 +1264,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 jobs_folder_icon = ui.icon("folder", color="grey-6", size="xs")
                 jobs_folder_label = ui.label("").classes("edh-muted text-caption edh-mono grow min-w-0 break-all")
                 ui.button("Jobs folder", icon="folder_shared", on_click=lambda: later(edit_jobs_folder)).props(
-                    "flat dense no-caps size=sm").tooltip("share jobs with colleagues on this server")
+                    "flat dense no-caps size=sm").classes("edh-tour-jobs-folder").tooltip("share jobs with colleagues on this server")
             jobs_rollup = ui.html("", sanitize=False).classes("text-body2 pb-3")
             jobs_announce = ui.label("").classes("sr-only").props("role=status aria-live=polite")
             jobs_box = ui.column().classes("w-full gap-2")
@@ -1309,6 +1374,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
             return
         ds_info.content = "_loading dataset structure…_"
         try:
+            if refresh:
+                ctx["plan_cache"].clear()
             ds = await be.call("dataset_load", info=info, key=f["key"], refresh=refresh)
         except BackendError as e:
             if f["dataset"] == info["id"] and f["source"] == "edh":
@@ -1337,6 +1404,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         """A CDS dataset from its download form (public); with a key, also its licence status (free)."""
         ds_info.content = "_reading the dataset's download form…_"
         try:
+            if refresh:  # e.g. after accepting a licence
+                ctx["plan_cache"].clear()
             d = await be.call("cds_describe", dataset=info["id"], key=f["key"], refresh=refresh)
         except BackendError as e:
             if f["dataset"] == info["id"] and f["source"] == "cds":
@@ -1510,9 +1579,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
             if extend:
                 steps.append(("Store", "Icechunk", "the existing one, extended"))
             else:
+                pl = ctx.get("plan") or {}
+                rechunk = any(x["layout"] == pl.get("layout") and x["export"] != "direct copy"
+                              for x in pl.get("rows") or [])
+                kept = ("rechunked to your layout at the end" + ("; first copy freed" if f.get("prune_history")
+                                                                  else "; both copies kept")
+                        if rechunk else "kept, with its commit history")
                 steps.append(("Staging" if fmt_out == "zarr" else "Store", "Icechunk",
-                              "resumable; removed after export" if fmt_out == "zarr" else
-                              "kept, with its commit history"))
+                              "resumable; removed after export" if fmt_out == "zarr" else kept))
             if fmt_out != "icechunk":
                 steps.append(("Output", "Zarr v3", "written at the end"))
         flow_box.clear()
@@ -2165,14 +2239,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
         return ctx["rec"] or ("auto", "")
 
     def layout_choice() -> str:
-        if f["out_format"] == "icechunk":
-            return "auto"
         return f["chunk_layout"] or rec_of()[0]
 
-    def build_spec() -> JobSpec:
+    def build_spec(layout: str | None = None) -> JobSpec:
+        """The job the form describes; ``layout``: another chunk layout than the chosen one (plans made ahead)."""
         info = ctx.get("info") or {}
         pts = parse_points(f["points"] or "") if f["mode"] == "points" else []
-        custom = layout_choice() == "custom"
+        layout = layout or layout_choice()
+        custom = layout == "custom"
         cds = f["source"] == "cds"
         grid = None
         if cds and f["grid"] != "native":
@@ -2219,13 +2293,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 target_store=f.get("target_store") or None,
                 extend_direction=f.get("extend_direction", "forward"),
                 keepbits=None if f["lossless"] else int(f["keepbits"] or 13),
-                chunk_layout=layout_choice(),
+                chunk_layout=layout,
                 chunk_time=_int(f["chunk_time"]) if custom else None,
                 chunk_lat=_int(f["chunk_lat"]) if custom else None,
                 chunk_lon=_int(f["chunk_lon"]) if custom else None,
                 chunk_points=_int(f["chunk_points"]) if custom else None,
                 dtype=f["dtype"], compressor=f["compressor"], clevel=int(f["clevel"] or 0), shuffle=f["shuffle"],
                 sharding=bool(f["sharding"]), shard_auto=bool(f["shard_auto"]),
+                prune_history=bool(f.get("prune_history", True)),
                 shard_time=_int(f["shard_time"]), shard_space=_int(f["shard_space"]),
                 extra_attrs=parse_attrs(f["extra_attrs"])),
             download=DownloadSpec(key=f["key"], connections=int(f["connections"] or 1),
@@ -2248,12 +2323,73 @@ def build_page(be, local: bool = False, embedded: bool = False):
         launch_why.text = why
         launch_why.set_visibility(bool(why))
 
+    def plan_key(spec_d: dict, follow: bool) -> str:
+        return json.dumps([spec_d, int(f["connections"] or 1), follow], sort_keys=True, default=str)
+
+    def cached_plan(key: str) -> dict | None:
+        """A plan made for exactly this form a moment ago (or ahead of time, see ``plan_ahead``)."""
+        hit = ctx["plan_cache"].get(key)
+        if hit and time.monotonic() - hit[0] < PLAN_CACHE_TTL:
+            ctx["plan_cache"].move_to_end(key)
+            return hit[1]
+        return None
+
+    def keep_plan(key: str, res: dict):
+        if res.get("ok"):
+            ctx["plan_cache"][key] = (time.monotonic(), res)
+            while len(ctx["plan_cache"]) > PLAN_CACHE_SIZE:
+                ctx["plan_cache"].popitem(last=False)
+
+    async def fetch_plan(spec_d: dict, follow: bool) -> dict:
+        key = plan_key(spec_d, follow)
+        res = cached_plan(key)
+        if res is None:
+            res = await be.call("plan", spec=spec_d, connections=int(f["connections"] or 1), follow=follow)
+            keep_plan(key, res)
+        return res
+
+    def plan_ready() -> bool:
+        """Whether the form's plan is in the cache (shown at once, without waiting for typing to settle)."""
+        try:
+            return cached_plan(plan_key(build_spec().to_dict(), f["chunk_layout"] is None)) is not None
+        except (ValueError, TypeError, KeyError):
+            return False
+
+    async def plan_ahead(seq: int, res: dict):
+        """Plan the other chunk layouts in the background, one at a time, so switching to one is instant. The
+        backend keeps the selection's plan, so each takes milliseconds; a form change stops it."""
+        if ctx.get("files_only") or (f["source"] == "cds" and (not res.get("checked") or res.get("licences_missing")
+                                                                or not res.get("rows"))):
+            return  # a CDS plan that was not checked would ask the CDS again for each layout
+        rec = rec_of()[0]
+        lays = ["auto", "timeseries", "maps"]
+        if any(f.get(k) for k in ("chunk_time", "chunk_lat", "chunk_lon", "chunk_points")):
+            lays.append("custom")
+        for lay in lays:
+            await asyncio.sleep(0)
+            if seq != ctx["plan_seq"]:
+                return
+            try:
+                d = build_spec(lay).to_dict()
+            except (ValueError, TypeError, KeyError):
+                continue
+            key = plan_key(d, lay == rec)
+            if cached_plan(key) is not None:
+                continue
+            try:
+                r = await be.call("plan", spec=d, connections=int(f["connections"] or 1), follow=lay == rec)
+            except BackendError:
+                return
+            if seq != ctx["plan_seq"]:
+                return
+            keep_plan(key, r)
+
     def schedule_plan():
         if ctx["plan_task"]:
             ctx["plan_task"].cancel()
         ctx["plan"] = None  # the form changed: the plan shown no longer applies, so it cannot be launched
         block_launch(planning=True)
-        ctx["plan_task"] = ui.timer(0.4, update_plan, once=True)
+        ctx["plan_task"] = ui.timer(0.01 if plan_ready() else 0.4, update_plan, once=True)
 
     def plan_failed(e):
         """A plan that cannot be shown is not launched either: the button stays disabled and the reason is shown."""
@@ -2300,8 +2436,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     return
             try:
                 spec_ = build_spec()
-                res = await be.call("plan", spec=spec_.to_dict(), connections=int(f["connections"] or 1),
-                                    follow=f["chunk_layout"] is None and f["out_format"] != "icechunk")
+                res = await fetch_plan(spec_.to_dict(), f["chunk_layout"] is None)
             except (BackendError, ValueError) as e:
                 res = {"ok": False, "error": str(e)}
             if seq != ctx["plan_seq"]:
@@ -2311,6 +2446,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     ctx["plan"] = res
                     render_cds_summary(res, spec_)
                     render_cds_structure(res)
+                    background_tasks.create(plan_ahead(seq, res), name="plan ahead")
                 except Exception as e:  # noqa: BLE001
                     plan_failed(e)
                 return
@@ -2338,6 +2474,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
             else:
                 out_paths.text = "→ " + "   ·   ".join(p for p in (res["paths"]["zarr"], res["paths"]["icechunk"]) if p)
             allow_launch()
+            background_tasks.create(plan_ahead(seq, res), name="plan ahead")
         except Exception as e:  # noqa: BLE001
             plan_failed(e)
 
@@ -2361,19 +2498,21 @@ def build_page(be, local: bool = False, embedded: bool = False):
                              + ("" if res["checked"] else " (local count)")).classes("text-caption edh-muted")
             with ui.grid(columns=2).classes("w-full gap-3"):
                 kpi("Download", f"≈ {human_bytes(s['download_bytes_est'])}" if s["download_bytes_est"] else "—",
-                    "estimate · GRIB, 16 bits a value" if s["download_bytes_est"] else "known after the first file")
+                    "estimate · GRIB, 16 bits a value" if s["download_bytes_est"] else "known after the first file",
+                    help=HELP_DOWNLOAD_CDS)
                 st = res.get("struct")
                 fmt = f["out_format"]
                 if ctx.get("files_only"):
                     kpi("Output", "files", "as the CDS delivers them")
                 elif st:
-                    kpi({"zarr": "Zarr size", "both": "Zarr + Icechunk", "icechunk": "Icechunk size"}[fmt],
-                        f"≈ {human_bytes(st['disk'] * (2 if fmt == 'both' else 1))}",
-                        f"estimate · {human_bytes(st['raw'])} raw")
+                    kpi({"zarr": "Zarr on disk", "both": "Zarr + Icechunk on disk",
+                         "icechunk": "Icechunk on disk"}[fmt],
+                        f"≈ {human_bytes(res['disk']['final'] if res.get('disk') else st['disk'] * (2 if fmt == 'both' else 1))}",
+                        store_sub(res.get("disk"), False, st["raw"]), help=HELP_STORE)
                 else:
-                    kpi("Zarr size", "—", "known once the files arrive" if s["tier"] == "netcdf"
+                    kpi("Zarr on disk", "—", "known once the files arrive" if s["tier"] == "netcdf"
                         else "known after the first file")
-                kpi("Fields", f"{s['fields']:,}", "variables × levels × time steps")
+                kpi("Fields", f"{s['fields']:,}", "variables × levels × time steps", help=HELP_FIELDS)
                 kpi("Time steps", f"{s['steps']:,}" if s["steps"] else "—", "requested from the CDS")
             if s["first"]:
                 kv("Period", f"{s['first'][:16]} → {s['last'][:16]}")
@@ -2481,7 +2620,9 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     'thickness=0.18 track-color=grey-9 aria-label="Share of the remaining monthly quota this job uses"')
                 with ui.column().classes("gap-0"):
                     ui.label(f"{s['requests']:,}").classes("edh-hero-value")
-                    ui.label("requests").classes("edh-muted")
+                    with ui.row().classes("items-center gap-1 no-wrap"):
+                        ui.label("requests").classes("edh-muted")
+                        tip(HELP_REQUESTS_EDH)
                     if k:
                         ui.label(f"{100 * share:.1f}% of {left:,} left this month" if share <= 1 else
                                  f"{share:.1f}× this month's remaining {left:,}").classes(f"text-caption text-{color}")
@@ -2492,17 +2633,21 @@ def build_page(be, local: bool = False, embedded: bool = False):
                           "The job pauses at the limit.")).classes("text-caption text-warning")
             with ui.grid(columns=2).classes("w-full gap-3"):
                 kpi("Download", f"≈ {human_bytes(est['download'])}",
-                    "measured" if est["download_measured"] else "estimate · whole source chunks")
+                    "measured" + plus_minus(est.get("download_err")) if est["download_measured"]
+                    else "estimate · whole source chunks",
+                    help=HELP_DOWNLOAD_EDH)
                 fmt = f["out_format"]
-                kpi({"zarr": "Zarr size", "both": "Zarr + Icechunk", "icechunk": "Icechunk size"}[fmt],
-                    f"≈ {human_bytes(est['zarr'] * (2 if fmt == 'both' else 1))}",
-                    ("measured" if est["zarr_measured"] else "estimate") + f" · {human_bytes(est['raw'])} raw")
-                kpi("Time steps", f"{s['periods']:,}", f"{s['units']:,} commits")
+                kpi({"zarr": "Zarr on disk", "both": "Zarr + Icechunk on disk", "icechunk": "Icechunk on disk"}[fmt],
+                    f"≈ {human_bytes(plan['disk']['final'] if plan.get('disk') else est['zarr'] * (2 if fmt == 'both' else 1))}",
+                    store_sub(plan.get("disk"), est["zarr_measured"], est["raw"], est.get("zarr_err")), help=HELP_STORE)
+                kpi("Time steps", f"{s['periods']:,}", f"{s['units']:,} commits", help=HELP_STEPS)
                 kpi("Est. time", human_duration(est["eta_s"]) if est["eta_s"] else "—",
-                    f"at {human_bytes(est['throughput'])}/s" if est["eta_s"] else "measure on a sample")
+                    f"at {human_bytes(est['throughput'])}/s" if est["eta_s"] else "measure on a sample",
+                    help=HELP_ETA)
             if s["first"]:
                 kv("Period", f"{s['first'][:16]} → {s['last'][:16]}")
-            kv("Grid", " × ".join(map(str, s["space"])) + (" points" if f["mode"] == "points" else ""))
+            kv("Grid", " × ".join(map(str, s["space"])) + (" points" if f["mode"] == "points" else ""),
+               help=HELP_GRID)
             if s["levels"]:
                 kv("Levels", ", ".join(map(str, s["levels"])))
             for part in plan.get("parts") or []:
@@ -2511,7 +2656,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 kv(part["dataset"], f"{', '.join(part['outputs'])} · {part['requests']:,} requests{own}")
             if not plan.get("parts"):
                 kv("Outputs", ", ".join(s["outputs"]))
-            kv("Chunks", chunking.TITLES[plan["layout"]] + (" (recommended)" if plan["layout"] == rec_of()[0] else ""))
+            kv("Chunks", chunking.TITLES[plan["layout"]] + (" (recommended)" if plan["layout"] == rec_of()[0] else ""),
+               help=HELP_CHUNKS)
             for w in s["warnings"]:
                 with ui.row().classes("items-start gap-2 no-wrap"):
                     ui.icon("warning_amber", color="warning", size="xs")
@@ -2523,6 +2669,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         chosen = plan["layout"]
         opts = {r["layout"]: ("★ " if r["layout"] == rec_layout else "") + r["title"] for r in rows}
         layout_toggle.set_options(opts, value=chosen)
+        render_flow()
         rec_label.text = f"★ recommended: {reason}"
         r = next(x for x in rows if x["layout"] == chosen)
         metrics.clear()
@@ -2531,7 +2678,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
             _chip("Chunks", f"{r['n_chunks']:,}", "first variable")
             _chip("Time series at a cell", _n(r["point_series_chunks"], "chunk"), _mb(r["point_series_mb"]) + " read")
             _chip("Map at one step", _n(r["map_chunks"], "chunk"), _mb(r["map_mb"]) + " read")
-            _chip("Export", r["export"], "from the download staging")
+            _chip("After the download", r["export"], "from the download's chunks")
         compare.clear()
         with compare:
             cols = [{"name": k, "label": l, "field": k, "align": "left" if k == "layout" else "right"} for k, l in (
@@ -2670,6 +2817,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         try:
             await be.call("sample_run", spec=build_spec().to_dict(), key=f["key"], n=n, on_event=prog)
             sample_status.text = f"measured on {n} chunks ({n} requests)"
+            ctx["plan_cache"].clear()  # the estimates now use the measurement
         except (BackendError, ValueError) as e:
             sample_status.text = ""
             ui.notify(f"sample failed: {e}", type="negative")
@@ -3133,14 +3281,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
     def _job_people(s) -> str:
         """Who started the job and who runs it, when that is someone else (shared jobs folder)."""
         me = (ctx.get("jobs_folder") or {}).get("user")
-        by, run = s.get("created_by"), s.get("run_by")
-        if not by and not run:
+        by, runner_ = s.get("created_by"), s.get("run_by")
+        if not by and not runner_:
             return ""
-        if by == me and run in (None, me) and not (ctx.get("jobs_folder") or {}).get("shared"):
+        if by == me and runner_ in (None, me) and not (ctx.get("jobs_folder") or {}).get("shared"):
             return ""
         out = f"started by {'you' if by == me else by}" if by else ""
-        if run and run != by:
-            out += f"{' · ' if out else ''}{'running' if s.get('alive') else 'last run'} by {'you' if run == me else run}"
+        if runner_ and runner_ != by:
+            out += f"{' · ' if out else ''}{'running' if s.get('alive') else 'last run'} by {'you' if runner_ == me else runner_}"
         return out
 
     def _my_keys(source: str) -> list[str]:
@@ -3353,6 +3501,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                  chunk_lat=o.chunk_lat, chunk_lon=o.chunk_lon, chunk_points=o.chunk_points, dtype=o.dtype,
                  compressor=o.compressor, clevel=o.clevel, shuffle=o.shuffle, sharding=o.sharding,
                  shard_auto=o.shard_auto, shard_time=o.shard_time or 1, shard_space=o.shard_space or 4,
+                 prune_history=o.prune_history,
                  extra_attrs="\n".join(f"{k} = {v}" for k, v in o.extra_attrs.items()),
                  key=dl.key or ctx["keys"]["default"], connections=dl.connections, spool_dir=dl.spool_dir or "",
                  max_spool_gb=dl.max_spool_gb, min_free_gb=dl.min_free_gb, quota_safety=dl.quota_safety,
@@ -3596,7 +3745,7 @@ def _int(v):
 _WATCHED = ("extra", "start", "end", "start_hour", "end_hour", "freq", "hours", "tz_offset", "mode", "west", "south", "east", "north", "points",
             "lon_convention", "directory", "name", "out_format", "target_mode", "target_store", "extend_direction", "keepbits", "lossless", "chunk_layout",
             "chunk_time", "chunk_lat", "chunk_lon", "chunk_points", "dtype", "compressor", "clevel", "shuffle",
-            "sharding", "shard_auto", "shard_time", "shard_space", "extra_attrs", "connections",
+            "sharding", "shard_auto", "shard_time", "shard_space", "prune_history", "extra_attrs", "connections",
             "quota_safety", "wait_for_quota", "memory_gb", "key", "grid", "grid_custom", "max_inflight", "pack",
             "max_request_gb")
 

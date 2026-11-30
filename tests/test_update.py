@@ -148,3 +148,11 @@ def test_release_notes_excerpt():
     assert text.splitlines() == ["## What's new", "", "- change 0", "- change 1", "- change 2"] and cut
     assert update.notes_excerpt("- one\n- two") == ("- one\n- two", False)
     assert update.notes_excerpt("") == ("", False)
+
+
+def test_a_failed_check_also_waits_before_asking_again(offering):
+    """Rate-limited (403) is exactly when every page load must not ask GitHub again."""
+    offering["served"] = OSError("HTTP Error 403: rate limit exceeded")
+    for _ in range(20):
+        assert update.check() is None
+    assert offering["calls"] == 1

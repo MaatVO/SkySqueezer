@@ -103,7 +103,10 @@ def describe(plan, ratio: float, ratios: dict | None = None) -> dict:
                 raw=raw, disk=raw * (ratios or {}).get(name, ratio)))
     attrs = ["title", "source", "Conventions", "license", "history", "edh_job (all settings)", "edh_plan",
              "edh_status"] + list((o.extra_attrs or {}).keys())
-    return dict(name=f"{o.name}.zarr", coords=coords, data=data, attrs=attrs, codecs=codecs_text(o),
+    ic_only = not o.export_zarr  # the kept repository, in the same layout (rechunked in place)
+    return dict(name=f"{o.name}.icechunk" if ic_only else f"{o.name}.zarr",
+                format="Icechunk" if ic_only else "Zarr v3", coords=coords, data=data, attrs=attrs,
+                codecs=codecs_text(o),
                 raw=sum(d["raw"] for d in data), disk=sum(d["disk"] for d in data),
                 files=sum(d["n_files"] for d in data))
 
@@ -155,10 +158,10 @@ def tree_html(d: dict, max_vars: int | None = None) -> str:
         if v["shards"]:
             det += f'<br>shard <b>{" × ".join(f"{c:,}" for c in v["shards"])}</b> · {v["n_files"]:,} files'
         if v["disk"] is not None:
-            det += (f'<br>{human_bytes(v["raw"])} raw → <b>{"" if d.get("measured") else "≈ "}'
+            det += (f'<br>{human_bytes(v["raw"])} uncompressed → <b>{"" if d.get("measured") else "≈ "}'
                     f'{human_bytes(v["disk"])}</b> on disk')
         else:
-            det += f'<br>{human_bytes(v["raw"])} raw'
+            det += f'<br>{human_bytes(v["raw"])} uncompressed'
         item("   " + ("└─" if last else "├─"), "   " + ("   " if last else "│  ") + "   ", "grid_on", "st-var",
              v["name"], f"({dims})", v["dtype"], det)
     if hidden:

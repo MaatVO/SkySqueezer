@@ -54,3 +54,40 @@ def test_list_dirs_for_the_folder_picker(tmp_path):
     assert service.list_dirs(str(tmp_path / "new" / "deeper"))["path"] == str(tmp_path)
     assert service.list_dirs("")["path"] == r["home"]
     assert service.list_dirs("/")["parent"] is None
+
+
+def test_a_selection_is_planned_once_for_every_layout(home, fake_edh, monkeypatch):
+    """Choosing a chunk layout, an encoding or a format reuses the selection's plan; another selection, or
+    another memory limit (it groups the tiles), plans again."""
+    from skysqueezer import planner, service
+
+    built = []
+    orig = planner.Plan.__init__
+
+    def counting(self, spec, ds):
+        built.append(spec.time.end)
+        orig(self, spec, ds)
+
+    monkeypatch.setattr(planner.Plan, "__init__", counting)
+    monkeypatch.setattr(service, "_PLAN_CACHE", type(service._PLAN_CACHE)())
+    service.dataset_load({"id": "fake", "title": "Fake", "url": fake_edh.url}, "test")
+    spec = JobSpec(dataset="fake", dataset_url=fake_edh.url, variables=["t2m"],
+                   time=TimeSpec("2019-11-10", "2019-11-20", "none"), area=AreaSpec("global"))
+    spec.output.directory, spec.download.key = str(home / "out"), "test"
+    shapes = {}
+    for lay in ("auto", "timeseries", "maps"):
+        d = spec.to_dict()
+        d["output"]["chunk_layout"] = lay
+        r = service.plan(d, 4, False)
+        assert r["ok"] and r["layout"] == lay
+        periods = r["summary"]["periods"]
+        shapes[lay] = r["struct"]["data"][0]["chunks"]
+    d["output"].update(sharding=True, compressor="zstd", export_zarr=False)
+    assert service.plan(d, 4, False)["ok"]
+    assert len(built) == 1 and len({str(v) for v in shapes.values()}) == 3  # one plan, three layouts
+
+    d["time"]["end"] = "2019-11-15"
+    assert service.plan(d, 4, False)["summary"]["periods"] < periods
+    d["download"]["memory_gb"] = 1
+    assert service.plan(d, 4, False)["ok"]
+    assert len(built) == 3

@@ -187,3 +187,72 @@ def test_deleting_outputs_removes_only_stores(home, fake_edh):
         (home / n / "thesis.tex").write_text("x")
     runner.delete(d, outputs=True)
     assert (home / "precious.zarr" / "thesis.tex").exists() and (home / "precious.icechunk" / "thesis.tex").exists()
+
+
+def _planted(name: str, spec: JobSpec, state: dict) -> "os.PathLike":
+    d = paths.jobs_dir() / name
+    d.mkdir()
+    (d / "job.json").write_text(json.dumps({"spec": spec.to_dict()}))
+    (d / "state.json").write_text(json.dumps(state))
+    return d
+
+
+def test_a_spool_dir_from_job_json_never_deletes_another_folder(home, monkeypatch):
+    """job id = folder name and spool_dir both come from the shared folder: <spool_dir>/<id> can name any folder."""
+    monkeypatch.setenv("SKS_DL_JOBS_DIR", str(home / "shared"))
+    victim = home / "victim"
+    (victim / "Documents").mkdir(parents=True)
+    (victim / "Documents" / "thesis.tex").write_text("x")
+    s = JobSpec(variables=["t2m"], output=OutputSpec(directory=str(home / "out"), name="x"),
+                download=DownloadSpec(spool_dir=str(victim)))
+    d = _planted("Documents", s, {"status": "paused"})
+    runner.delete(d)
+    assert (victim / "Documents" / "thesis.tex").exists() and not d.exists()
+
+
+def test_a_marked_spool_is_still_deleted_in_a_shared_folder(home, monkeypatch):
+    monkeypatch.setenv("SKS_DL_JOBS_DIR", str(home / "shared"))
+    s = JobSpec(variables=["t2m"], output=OutputSpec(directory=str(home / "out"), name="x"),
+                download=DownloadSpec(spool_dir=str(home / "spool")))
+    d = runner.create_job(s)
+    sp = s.make_spool(d.name, d)
+    (sp / "chunk").write_bytes(b"x")
+    runner.delete(d)
+    assert not sp.exists()
+
+
+def test_an_edited_state_never_deletes_another_store(home, monkeypatch):
+    """state.json says "exported" and keep_icechunk is off: only a repository this job made may be removed."""
+    import icechunk as ic
+    import zarr
+
+    monkeypatch.setenv("SKS_DL_JOBS_DIR", str(home / "shared"))
+    data = home / "data"
+    data.mkdir()
+    ic.Repository.create(ic.local_filesystem_storage(str(data / "era5.icechunk")))
+    zarr.open_group(str(data / "era5.zarr"), mode="w")
+    s = JobSpec(variables=["t2m"], output=OutputSpec(directory=str(data), name="era5", keep_icechunk=False))
+    d = _planted("evil", s, {"status": "paused", "exported": True})
+    runner.run_foreground(d)
+    assert (data / "era5.icechunk").exists()
+
+
+def test_stop_signals_only_a_worker_of_the_job(home, monkeypatch):
+    """The PID in state.json is anyone's to edit: Pause must never signal a process that is not the job's worker."""
+    import subprocess
+
+    monkeypatch.setenv("SKS_DL_JOBS_DIR", str(home / "shared"))
+    p = subprocess.Popen(["sleep", "60"])
+    try:
+        s = JobSpec(variables=["t2m"])
+        future = _planted("future", s, {"status": "starting", "pid": p.pid, "launched_at": time.time() + 1e9})
+        assert not runner.status(future)["alive"]  # a launch time in the future is not "just launched"
+        now = _planted("now", s, {"status": "starting", "pid": p.pid, "launched_at": time.time()})
+        for d in (future, now):
+            runner.stop(d, "pause")
+        time.sleep(0.3)
+        assert p.poll() is None
+        assert json.loads((now / "control.json").read_text())["action"] == "pause"  # the worker reads this
+    finally:
+        p.kill()
+        p.wait()

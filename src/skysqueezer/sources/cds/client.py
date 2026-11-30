@@ -384,7 +384,7 @@ class CDSClient:
         found: dict[str, dict] = {}
         if not want:
             return found
-        out, url = [], f"/retrieve/v1/jobs?limit={limit}"
+        url = f"/retrieve/v1/jobs?limit={limit}"
         for _ in range(max(1, -(-len(want) // limit)) + 1):
             d = (await self._call("GET", url))[1]
             page = d.get("jobs", [])

@@ -5,8 +5,10 @@ import os
 os.environ.setdefault("ICECHUNK_LOG", "error")
 
 import asyncio
+import itertools
 import math
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -316,7 +318,6 @@ def _rechunk_export(src_store, out: str, plan: "Plan | list[Plan]", memory_gb: f
                              attributes=dict(arr.attrs))
         a[...] = arr[...]
     budget = memory_gb * 1e9 / 3
-    total = 0
     blocks_all = []
     for name, (p, vp) in data_vars.items():
         arr = src[name]
@@ -336,8 +337,182 @@ def _rechunk_export(src_store, out: str, plan: "Plan | list[Plan]", memory_gb: f
             done += 1
             if progress:
                 progress(done, n_blocks)
-        total += 1
     return n_blocks
+
+
+# ---------------------------------------------------------------- the job's layout inside the repository
+RECHUNK_BRANCH = "sks-rechunk"
+STAGE = "_sks_extend"  # the new period of an extension, in the download layout, until it is merged
+COMMIT_EVERY_S = 60
+
+
+def _layout(arr) -> tuple:
+    return tuple(arr.chunks), (tuple(arr.shards) if arr.shards else None)
+
+
+def _region_blocks(src_chunks, dst_unit, shape, budget, itemsize, t0: int = 0, t1: int | None = None) -> list:
+    """Slices covering ``shape`` (first dimension limited to ``[t0, t1)``), in memory-bounded blocks aligned to
+    the destination's write unit (shard or chunk): every destination unit is written by one block only."""
+    t1 = shape[0] if t1 is None else t1
+    span = (t1 - t0, *shape[1:])
+    blk = _block_shape(src_chunks, dst_unit, span, budget, itemsize)
+    d0 = dst_unit[0]
+    bt = max(d0, blk[0] // d0 * d0)
+    edges = sorted({t0, t1, *range((t0 // bt + 1) * bt, t1, bt)})
+    first = [slice(a, b) for a, b in itertools.pairwise(edges)]
+    rest = [[slice(s, min(s + b, n)) for s in range(0, n, b)] for b, n in zip(blk[1:], shape[1:])]
+    return [tuple(x) for x in itertools.product(first, *rest)]
+
+
+def layout_changes(repo: ic.Repository, plan: "Plan | list[Plan]") -> dict:
+    """The data variables of ``main`` whose chunks or shards differ from the job's layout: name -> (chunks,
+    shards) wanted."""
+    plans = plan if isinstance(plan, list) else [plan]
+    g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    out = {}
+    for p in plans:
+        for vp in p.vars:
+            sh = p.export_shards(vp)
+            want = (tuple(p.export_chunks(vp)), tuple(sh) if sh else None)
+            for n in vp.out_names:
+                if n in g and _layout(g[n]) != want:
+                    out[n] = want
+    return out
+
+
+def in_job_layout(repo: ic.Repository, plan: "Plan | list[Plan]") -> bool:
+    """Whether ``main`` is in the job's chunk layout and shards, and that layout is not the download's: the store
+    was rechunked in place (its bytes can be copied as they are). Read from the store, so a crash between the
+    rechunk and the job's state file cannot lose it."""
+    plans = plan if isinstance(plan, list) else [plan]
+    if layout_changes(repo, plans):
+        return False
+    return any(p.export_shards(vp) or tuple(p.export_chunks(vp)) != tuple(p.out_chunks(vp))
+               for p in plans for vp in p.vars)
+
+
+def rechunk_repo(repo: ic.Repository, plan: "Plan | list[Plan]", memory_gb: float = 16.0, progress=None,
+                 stop=None, verify_progress=None, log=None) -> int | None:
+    """Rewrite the data variables of ``main`` in the job's chunk layout and shards (the download writes the
+    download layout: one chunk per unit, each written once).
+
+    The work happens on a side branch, committed about every minute so a paused or crashed job resumes where
+    it stopped; ``main`` keeps the download layout, readable, until the copy is verified identical, then
+    moves to it. Returns the number of variables rewritten, or None when ``stop()`` asked to stop."""
+    plans = plan if isinstance(plan, list) else [plan]
+    o = plans[0].spec.output
+    main = repo.lookup_branch("main")
+    meta = {}
+    if RECHUNK_BRANCH in repo.list_branches():
+        tip = repo.lookup_branch(RECHUNK_BRANCH)
+        meta = next(repo.ancestry(branch=RECHUNK_BRANCH)).metadata or {}
+        if tip == main or meta.get("sks_rechunk_from") != main:  # done earlier, or made from another state
+            repo.delete_branch(RECHUNK_BRANCH)
+            meta = {}
+    todo = layout_changes(repo, plans)
+    if not todo:
+        return 0
+    src = zarr.open_group(repo.readonly_session(snapshot_id=main).store, mode="r")
+    if not meta:
+        repo.create_branch(RECHUNK_BRANCH, main)
+        s = repo.writable_session(RECHUNK_BRANCH)
+        g = zarr.open_group(s.store, mode="r+")
+        for name, (chunks, shards) in todo.items():
+            a = src[name]
+            g.create_array(name, shape=a.shape, dtype=a.dtype, chunks=chunks, shards=shards,
+                           fill_value=a.fill_value, compressors=compressors(o),
+                           dimension_names=a.metadata.dimension_names, attributes=dict(a.attrs), overwrite=True)
+        meta = {"sks_rechunk_from": main, "done": {}}
+        s.commit("rechunk: the job's layout", metadata=meta)
+    done = dict(meta.get("done") or {})
+    budget = memory_gb * 1e9 / 3
+    work = []
+    for name, (chunks, shards) in todo.items():
+        a = src[name]
+        work.append((name, a, _region_blocks(a.chunks, shards or chunks, a.shape, budget, a.dtype.itemsize)))
+    total = sum(len(b) for _, _, b in work)
+    n = sum(min(done.get(name, 0), len(b)) for name, _, b in work)
+    if log and n:
+        log(f"rechunking resumes at block {n:,}/{total:,}")
+
+    s = repo.writable_session(RECHUNK_BRANCH)
+    g = zarr.open_group(s.store, mode="r+")
+    last = time.monotonic()
+
+    def commit(msg):
+        nonlocal s, g, last
+        if s.has_uncommitted_changes:
+            s.commit(msg, metadata={"sks_rechunk_from": main, "done": done})
+        s = repo.writable_session(RECHUNK_BRANCH)
+        g = zarr.open_group(s.store, mode="r+")
+        last = time.monotonic()
+
+    for name, a, blocks in work:
+        d = g[name]
+        for k in range(done.get(name, 0), len(blocks)):
+            if stop and stop():
+                commit(f"rechunk: {n:,}/{total:,} blocks (paused)")
+                return None
+            d[blocks[k]] = a[blocks[k]]
+            done[name] = k + 1
+            n += 1
+            if progress:
+                progress(n, total)
+            if time.monotonic() - last > COMMIT_EVERY_S:
+                commit(f"rechunk: {n:,}/{total:,} blocks")
+                d = g[name]
+    commit("rechunk: all blocks")
+    tip = repo.lookup_branch(RECHUNK_BRANCH)
+    try:  # a wrong copy must never replace the data
+        verify_export(src.store, repo.readonly_session(snapshot_id=tip).store, memory_gb=memory_gb,
+                      progress=verify_progress)
+    except ExportVerificationError as e:
+        repo.delete_branch(RECHUNK_BRANCH)
+        raise ExportVerificationError(str(e).replace("export verification", "rechunk verification")) from e
+    repo.reset_branch("main", tip, from_snapshot_id=main)
+    repo.delete_branch(RECHUNK_BRANCH)
+    return len(todo)
+
+
+def prune_history(repo: ic.Repository) -> int:
+    """Drop every snapshot but the branch tips, then the data only they used (after a rechunk: the download
+    layout copy). Returns the bytes freed."""
+    now = datetime.now(timezone.utc)
+    repo.expire_snapshots(now)
+    return int(repo.garbage_collect(now).bytes_deleted)
+
+
+def merge_extension(repo: ic.Repository, job_id: str, memory_gb: float = 16.0, progress=None) -> int:
+    """Copy an extension's new period from its staging group into the store's arrays at its place in time,
+    one block per destination shard or chunk, then drop the group: one commit. Returns the blocks copied."""
+    s = repo.writable_session("main")
+    g = zarr.open_group(s.store, mode="r+")
+    ext = dict(g.attrs.get("edh_extensions") or {})
+    rec = dict(ext.get(job_id) or {})
+    if rec.get("merged") or STAGE not in g:
+        return 0
+    off = int(rec["offset"])
+    sub = g[STAGE]
+    budget = memory_gb * 1e9 / 3
+    work = []
+    for name, a in sub.arrays():
+        d = g[name]
+        blocks = _region_blocks(a.chunks, d.shards or d.chunks, d.shape, budget, a.dtype.itemsize,
+                                t0=off, t1=off + a.shape[0])
+        work.append((a, d, blocks))
+    total = sum(len(b) for *_, b in work)
+    n = 0
+    for a, d, blocks in work:
+        for sl in blocks:
+            d[sl] = a[(slice(sl[0].start - off, sl[0].stop - off), *sl[1:])]
+            n += 1
+            if progress:
+                progress(n, total)
+    del g[STAGE]
+    ext[job_id] = {**rec, "merged": True}
+    g.attrs["edh_extensions"] = ext
+    s.commit(f"merge the extension of job {job_id}")
+    return total
 
 
 def set_attrs(repo: ic.Repository, attrs: dict, message: str) -> None:
@@ -483,9 +658,39 @@ def extension_done(repo: ic.Repository, job_id: str) -> dict | None:
     return (g.attrs.get("edh_extensions") or {}).get(job_id)
 
 
-def extend_repo(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str, job_id: str | None = None) -> dict:
+def _copy_blocks(shape, chunks, budget_bytes, itemsize) -> list[int]:
+    """A block shape for copying an array region within ``budget_bytes``: cut along chunk boundaries while a
+    dimension spans more than one chunk, and inside chunks only when one chunk (or shard) is itself too big."""
+    blk = list(shape)
+    while math.prod(blk) * itemsize > budget_bytes:
+        above = [i for i in range(len(blk)) if blk[i] > chunks[i]]
+        if above:
+            i = max(above, key=lambda k: blk[k] / chunks[k])
+            blk[i] = max(chunks[i], (blk[i] // chunks[i] // 2) * chunks[i])
+        else:
+            i = max(range(len(blk)), key=lambda k: blk[k])
+            if blk[i] <= 1:
+                break
+            blk[i] = (blk[i] + 1) // 2
+    return blk
+
+
+def _shift_later(arr, old_len: int, by: int, budget_bytes: float) -> None:
+    """Move ``arr[:old_len]`` to ``arr[by:by + old_len]`` (the array is already long enough), from the end
+    backwards so that nothing is overwritten before it is read, in blocks that fit ``budget_bytes``."""
+    unit = arr.shards or arr.chunks
+    blk = _copy_blocks((old_len, *arr.shape[1:]), unit, budget_bytes, arr.dtype.itemsize)
+    rest = [[slice(a, min(a + b, n)) for a in range(0, n, b)] for b, n in zip(blk[1:], arr.shape[1:])]
+    for end in range(old_len, 0, -blk[0]):
+        start = max(0, end - blk[0])
+        for tile in itertools.product(*rest):
+            arr[(slice(start + by, end + by), *tile)] = arr[(slice(start, end), *tile)]
+
+
+def extend_repo(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str, job_id: str | None = None,
+                memory_gb: float = 16.0) -> dict:
     """Make room for the new periods in every array of ``plan`` (all the parts' plans for a combined job), in
-    one commit."""
+    one commit. A backward extension moves the old data later in time within ``memory_gb``."""
     plans = plan if isinstance(plan, list) else [plan]
     plan = plans[0]
     s = repo.writable_session("main")
@@ -517,19 +722,30 @@ def extend_repo(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str, 
             if name in g:
                 arr = g[name]
                 arr.resize((total_len, *arr.shape[1:]))
-                ct = arr.chunks[0]
+                ct = (arr.shards or arr.chunks)[0]  # Icechunk stores a sharded array shard by shard
                 if new_len % ct == 0:
                     chunks_to_shift = new_len // ct
                     shift = [chunks_to_shift] + [0] * (arr.ndim - 1)
                     s.shift_array(f"/{name}", shift)
-                else:
-                    for start in range(old_len, 0, -ct):
-                        s_idx = max(0, start - ct)
-                        arr[s_idx + new_len : start + new_len] = arr[s_idx : start]
+                else:  # a rechunked store's chunk can be the whole period: never read it all at once
+                    _shift_later(arr, old_len, new_len, memory_gb * 1e9 / 3)
     else:
         raise ValueError(f"unknown extension direction {direction!r}")
 
-    result = {"old_len": old_len, "new_len": new_len, "offset": offset, "direction": direction}
+    # a store in another layout than the download's (rechunked, sharded): the units write the new period to a
+    # staging group in the download layout, merged once at the end, instead of rewriting each chunk many times
+    by_name = {n: (p, vp) for p in plans for vp in p.vars for n in vp.out_names if n in names}
+    staged = any(_layout(g[n]) != (tuple(p.out_chunks(vp)), None) for n, (p, vp) in by_name.items())
+    if staged:
+        if STAGE in g:
+            del g[STAGE]
+        sub = g.create_group(STAGE)
+        for n, (p, vp) in by_name.items():
+            a = g[n]
+            sub.create_array(n, shape=(new_len, *a.shape[1:]), dtype=a.dtype, chunks=p.out_chunks(vp),
+                             fill_value=a.fill_value, compressors=a.compressors,
+                             dimension_names=a.metadata.dimension_names)
+    result = {"old_len": old_len, "new_len": new_len, "offset": offset, "direction": direction, "staged": staged}
     if job_id:  # same commit as the resize, so it is all-or-nothing
         g.attrs["edh_extensions"] = {**(g.attrs.get("edh_extensions") or {}), job_id: result}
     s.commit(f"initialize {direction} time extension ({new_len} periods)")
@@ -651,11 +867,13 @@ def verify_export(src_store, out: str, memory_gb: float = 16.0, progress=None) -
 
 
 def export_zarr(repo: ic.Repository, out: Path, progress=None, consolidated: bool = True,
-                plan: "Plan | list[Plan] | None" = None, memory_gb: float = 16.0, verify_progress=None) -> int:
+                plan: "Plan | list[Plan] | None" = None, memory_gb: float = 16.0, verify_progress=None,
+                keep_layout: bool = False) -> int:
     """Write the committed state of ``main`` as a plain Zarr v3 directory.
 
     With the staging layout and no sharding, chunk bytes are copied as-is; otherwise the data variables are
-    rechunked (and sharded) into the layout chosen in the job, one memory-bounded block at a time.
+    rechunked (and sharded) into the layout chosen in the job, one memory-bounded block at a time. With
+    ``keep_layout`` the repository already has the job's layout (rechunked in place): its bytes are copied.
 
     The result is verified against the committed state (``verify_export``) before it replaces ``out``;
     on a mismatch the partial store is removed, ``out`` is left untouched and ``ExportVerificationError`` is raised."""
@@ -667,7 +885,7 @@ def export_zarr(repo: ic.Repository, out: Path, progress=None, consolidated: boo
     src = repo.readonly_session("main").store
     dst = zarr.storage.LocalStore(str(tmp))
     plans = plan if isinstance(plan, list) else [plan] if plan is not None else []
-    if any(export_needs_rechunk(p) for p in plans):
+    if not keep_layout and any(export_needs_rechunk(p) for p in plans):
         n = _rechunk_export(src, str(tmp), plan, memory_gb, progress)
     else:
         n = asyncio.run(_copy_store(src, dst, progress=progress))

@@ -5,6 +5,7 @@ time periods into *units* aligned with the source time chunks (one Icechunk comm
 space into processing *groups* that fit the memory budget.
 """
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -287,14 +288,13 @@ class Plan:
         for u in self.units:
             ch = self.unit_chunks(u)
             self.unit_needs.append(ch)
-            for c in ch:
-                self.chunk_last_unit[c] = u.index
+            self.chunk_last_unit.update(dict.fromkeys(ch, u.index))  # millions of chunks: no Python loop
         self.n_requests = len(self.chunk_last_unit)
-        raw = 0
-        for c in self.chunk_last_unit:
-            vp = self.vars[c[1]]
-            raw += int(np.prod(vp.var.chunks)) * vp.var.decoder().dtype.itemsize
-        self.raw_bytes = raw
+        # chunks per variable (index), counted once: the size estimates need them for every layout shown
+        per_var = Counter(c[1] for c in self.chunk_last_unit)
+        self.chunks_per_var = {self.vars[n].var.name: k for n, k in per_var.items()}
+        self.raw_bytes = sum(k * int(np.prod(self.vars[n].var.chunks)) * self.vars[n].var.decoder().dtype.itemsize
+                             for n, k in per_var.items())
 
     # ------------------------------------------------------------ output layout
     @property

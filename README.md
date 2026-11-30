@@ -580,7 +580,7 @@ The export process supports configurable chunking, sharding, compression and dat
 
 When Zarr export is selected, the temporary Icechunk repository is removed after successful export.
 
-If only Icechunk output is selected, the repository is retained.
+If only Icechunk output is selected, the repository is retained, in the chosen chunk layout and sharding.
 
 ### Reading the output with Xarray
 
@@ -658,11 +658,21 @@ The comparison includes:
 - Estimated cost of reading a complete grid-cell time series.
 - Estimated cost of reading a geographical map.
 
-The Icechunk repository always uses the Automatic download-aligned layout.
+While downloading, the Icechunk repository always uses the Automatic download-aligned layout.
 
-This ensures each source-aligned chunk is written only once, avoiding unnecessary rewrites during incremental processing.
+This ensures each source-aligned chunk is written only once, so parallel downloads and resuming stay safe.
 
-The final Zarr export can use a different layout through a local, memory-bounded rechunking operation.
+Any other layout, and sharding, is applied at the end through a local, memory-bounded rechunking pass:
+
+- Zarr output: the export is written in the chosen layout.
+- Kept Icechunk repository ("Icechunk only" or "Zarr + Icechunk"): the repository is rechunked in place. The
+  rewrite happens on a side branch and is committed about every minute, so pausing or a crash resumes where it
+  stopped. `main` keeps the download layout, still readable, until the new copy is verified identical; then
+  `main` moves to it.
+- By default the download-layout copy and its per-unit commit history are then removed, which frees about half
+  the disk. Turn off "Free the download copy after rechunking" to keep both.
+- Extending a rechunked store keeps its layout: the new period is downloaded in the download layout, then merged
+  into the store once, one block per shard or chunk.
 
 ### Supported compression codecs
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import asyncssh
 
-from . import __version__, backend, bundle, sshconfig
+from . import backend, bundle, sshconfig
 from .paths import config_dir
 from .util import read_json, write_json_atomic
 

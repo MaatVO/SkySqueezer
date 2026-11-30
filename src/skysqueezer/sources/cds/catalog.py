@@ -14,7 +14,6 @@ Everything is cached for a day; offline (``SKS_DL_OFFLINE``) the cache is used e
 """
 
 import asyncio
-import os
 import time
 
 from ...paths import cache_dir, env

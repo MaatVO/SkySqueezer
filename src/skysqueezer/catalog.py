@@ -8,11 +8,9 @@ Fetching ``zarr.json`` and coordinates costs a few requests per dataset per day 
 import asyncio
 import hashlib
 import logging
-import os
 import json
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import aiohttp
 import numpy as np

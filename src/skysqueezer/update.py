@@ -138,25 +138,28 @@ AVAILABLE: dict | None = None  # the newer release last found, waiting for the u
 UPDATED: str | None = None  # the version installed after the user said yes, which runs from the next start
 ENABLED = False  # this program may update itself (set by ``auto_update``)
 CHECK_TTL = 60.0  # seconds a check is reused: a reload storm must not hit GitHub's limit (60 requests/hour)
-_checked: tuple[float, dict | None] | None = None
+_checked: float | None = None  # when GitHub was last asked (monotonic), whatever the answer
+_check_lock = threading.Lock()
 
 
 def check(timeout: float = 6.0) -> dict | None:
     """The newer release to offer now, or None (up to date, already updated, offline, or not self-updating).
-    Called each time the app's page opens."""
+    Called each time the app's page opens; GitHub is asked at most once per ``CHECK_TTL``, a failed ask included
+    (rate-limited is exactly when asking again must wait), and pages opening together share one ask."""
     global AVAILABLE, _checked
     if not ENABLED or UPDATED:
         return None
-    now = time.monotonic()
-    if _checked is None or now - _checked[0] > CHECK_TTL:
-        try:
-            info = latest(timeout=timeout)
-        except Exception as e:  # noqa: BLE001 - offline, rate-limited …: this version just keeps running
-            print(f"(update check: {e})", flush=True)
-            return AVAILABLE  # what an earlier check found still stands
-        _checked = (now, info if info and is_newer(info["version"]) else None)
-        AVAILABLE = _checked[1]
-    return AVAILABLE
+    with _check_lock:
+        now = time.monotonic()
+        if _checked is None or now - _checked > CHECK_TTL:
+            _checked = now
+            try:
+                info = latest(timeout=timeout)
+            except Exception as e:  # noqa: BLE001 - offline, rate-limited …: this version just keeps running
+                print(f"(update check: {e})", flush=True)
+                return AVAILABLE  # what an earlier check found still stands
+            AVAILABLE = info if info and is_newer(info["version"]) else None
+        return AVAILABLE
 
 
 NOTES_LINES = 10  # lines of release notes shown in the pop-up

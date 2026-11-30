@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .job import JobSpec
-from .paths import jobs_dir
+from .paths import jobs_dir, shared_jobs_dir
 from .util import read_json, write_json_atomic
 
 ACTIVE = {"starting", "running", "waiting_quota", "exporting"}
@@ -133,16 +133,32 @@ def resolve(job: str | Path) -> Path:
     raise FileNotFoundError(f"job {job} not found" + (f" (ambiguous: {len(matches)} matches)" if matches else ""))
 
 
-def pid_alive(pid: int | None, job_dir: Path) -> bool:
+def worker_of(pid: int | None, job_dir: Path) -> bool | None:
+    """Whether process ``pid`` is a worker of this job (``... _worker <job folder>``); None when it cannot be told
+    (no /proc). The PID comes from state.json, which a member of a shared jobs folder can edit: only a real worker
+    of the job may be counted as it, or signalled."""
     if not pid:
         return False
-    if not _pid_exists(pid):
+    try:
+        args = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode(errors="ignore").split("\0")
+    except FileNotFoundError:
+        return False if Path("/proc/self").exists() else None
+    except (OSError, ValueError):
+        return None
+    if "_worker" not in args:
         return False
     try:
-        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore")
-        return str(job_dir.name) in cmd
+        me = Path(job_dir).resolve()
+        return any(a and Path(a).resolve() == me for a in args[args.index("_worker") + 1:])
     except OSError:
-        return True
+        return False
+
+
+def pid_alive(pid: int | None, job_dir: Path) -> bool:
+    if not pid or not _pid_exists(pid):
+        return False
+    w = worker_of(pid, job_dir)
+    return True if w is None else w
 
 
 def _pid_exists(pid) -> bool:
@@ -174,7 +190,8 @@ def status(job_dir: Path) -> dict:
     if links := planted_links(job_dir):
         s["status"] = "unreadable"
         s["error"] = f"{', '.join(links)} in the job folder is a symbolic link: refused, as a safety measure"
-    just_launched = st.get("status") == "starting" and time.time() - (st.get("launched_at") or 0) < START_GRACE
+    since = time.time() - (st.get("launched_at") or 0)
+    just_launched = st.get("status") == "starting" and 0 <= since < START_GRACE
     alive = run_lock_held(job_dir) or pid_alive(st.get("pid"), job_dir) or (
         just_launched and _pid_exists(st.get("pid")))
     if st.get("status") in ACTIVE and not alive:
@@ -280,10 +297,14 @@ def stop(job_dir: Path, action: str = "pause", wait: float = 0) -> bool:
             write_json_atomic(job_dir / "state.json", {**read_json(job_dir / "state.json", {}, dict),
                                                        "status": "cancelled", "pid": None})
         return False
-    try:
-        os.kill(st["pid"], signal.SIGTERM)
-    except PermissionError:  # another account's worker: it reads the action from control.json within seconds
-        pass
+    # the worker also reads the action from control.json within seconds (the only way to reach a worker of another
+    # account); the signal only makes it quicker, and goes only to a process proven to be this job's worker
+    w = worker_of(st.get("pid"), job_dir)
+    if w or (w is None and shared_jobs_dir() is None):
+        try:
+            os.kill(st["pid"], signal.SIGTERM)
+        except (PermissionError, ProcessLookupError):
+            pass
     t = time.time()
     while wait and time.time() - t < wait and pid_alive(st["pid"], job_dir):
         time.sleep(0.5)
@@ -303,6 +324,41 @@ def is_store(p: Path) -> bool:
     return False
 
 
+def _store_attrs(p: Path) -> dict:
+    """The root attributes of a Zarr or Icechunk store (``{}`` when they cannot be read)."""
+    try:
+        if p.suffix == ".zarr":
+            return read_json(p / "zarr.json", {}, dict).get("attributes") or {}
+        import zarr
+
+        from .store import open_repo
+
+        repo = open_repo(p)
+        if repo is None:
+            return {}
+        return dict(zarr.open_group(repo.readonly_session("main").store, mode="r").attrs)
+    except Exception:  # noqa: BLE001 - unreadable: not provably the job's
+        return {}
+
+
+def owned_store(p: Path, job_id: str, job_dir: Path | None = None) -> bool:
+    """Whether ``p`` is a store this job wrote, so that it may be deleted: a Zarr or Icechunk store (``is_store``)
+    whose attributes name the job (it made the store, or extended it) and, with ``job_dir``, owned by the account
+    that owns the job folder. job.json and state.json can be edited by any member of a shared jobs folder; without
+    this, a job pointed at a colleague's store would delete it under the colleague's account."""
+    p = Path(p)
+    if not is_store(p):
+        return False
+    if job_dir is not None and hasattr(os, "getuid"):
+        try:
+            if p.stat().st_uid != Path(job_dir).stat().st_uid:
+                return False
+        except OSError:
+            return False
+    a = _store_attrs(p)
+    return a.get("edh_job_id") == job_id or job_id in (a.get("edh_extensions") or {})
+
+
 def delete(job_dir: Path, outputs: bool = False) -> None:
     job_dir = Path(job_dir)
     st = status(job_dir)
@@ -313,6 +369,6 @@ def delete(job_dir: Path, outputs: bool = False) -> None:
         spec.remove_spool(job_dir.name, job_dir)
     if outputs and spec:
         for p in (spec.icechunk_path, spec.zarr_path):
-            if p.exists() and is_store(p):
+            if p.exists() and owned_store(p, job_dir.name, job_dir):
                 shutil.rmtree(p)
     shutil.rmtree(job_dir)

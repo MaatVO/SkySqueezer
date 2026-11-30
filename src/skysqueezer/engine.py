@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-from . import catalog, keys, quota, sources, store
+from . import catalog, chunking, keys, quota, sources, store
 from .aggregate import bitround, reduce_periods
 from .http import EDHClient, Fatal, QuotaReached, RequestCounter
 from .job import JobSpec
@@ -183,8 +183,7 @@ class Engine:
                 self.log.info(f"stopped ({status}); {len(self.state['units_done'])}/{len(plan.units)} units done")
                 self.save_state(status=status, pid=None, message=f"stopped: {self.stop_reason}")
                 return status
-            self._finish()
-            return "completed"
+            return self._finish()
         except Exception as e:
             self.log.exception(f"job failed: {e}")
             self.save_state(status="failed", pid=None, error=f"{type(e).__name__}: {e}")
@@ -241,8 +240,7 @@ class Engine:
                 self.log.info(f"stopped ({status}); {len(self.state['units_done'])}/{total} units done")
                 self.save_state(status=status, pid=None, message=f"stopped: {self.stop_reason}")
                 return status
-        self._finish()
-        return "completed"
+        return self._finish()
 
     def _open_repo(self):
         path = self.spec.icechunk_path
@@ -258,8 +256,11 @@ class Engine:
                 problem = store.check_extension(repo, plans, direction)
                 if problem:
                     raise Fatal(f"cannot extend {path.name}: {problem}")
-                done = store.extend_repo(repo, plans, direction, self.job_id)
-            self.time_offset = done["offset"]
+                done = store.extend_repo(repo, plans, direction, self.job_id,
+                                         memory_gb=self.spec.download.memory_gb)
+            # a store in another layout than the download's: the new period goes to a staging group first
+            self.stage_group = store.STAGE if done.get("staged") and not done.get("merged") else None
+            self.time_offset = 0 if self.stage_group else done["offset"]
             self.save_state(time_offset=self.time_offset, extend_direction=direction)
             self.repo = repo
             return
@@ -279,38 +280,131 @@ class Engine:
         self.time_offset = 0
         self.repo = repo
 
-    def _finish(self):
+    def _phase(self, title: str, path, message: str, unit: str = "objects"):
+        """Show a finishing step on the job card (``status`` exporting); returns its progress callback."""
+        self.save_state(status="exporting", message=message)
+        self.activity(force=True, stage="exporting", unit=None, downloads=None,
+                      export={"done": 0, "total": None, "path": str(path), "since": now_iso(), "title": title,
+                              "unit": unit})
+        self.log.info(message)
+
+        def progress(d, t):
+            self.activity(export={**(self._act.get("export") or {}), "done": d, "total": t})
+        return progress
+
+    def _should_stop(self) -> bool:
+        self.control_stop()
+        return self.stop_event.is_set()
+
+    def _finish(self) -> str:
         plan, spec = self.plan, self.spec
+        o = spec.output
         extra = {"edh_requests": self.state["requests_job"], "edh_bytes_downloaded": self.state["bytes_job"],
                  "edh_completed": now_iso()}
         plans = getattr(self, "plans", None)
-        if spec.output.target_mode == "extend":
+        keep_layout = False
+        if o.target_mode == "extend":
+            ext = store.extension_done(self.repo, self.job_id) or {}
+            if ext.get("staged") and not ext.get("merged"):
+                n = store.merge_extension(self.repo, self.job_id, spec.download.memory_gb, progress=self._phase(
+                    "Merging the new period", spec.icechunk_path,
+                    "merging the new period into the store's layout", unit="blocks"))
+                self.log.info(f"merged the new period ({n:,} blocks)")
+            g = zarr.open_group(self.repo.readonly_session("main").store, mode="r")
+            keep_layout = "edh_layout" in g.attrs  # rechunked when made: the companion Zarr copies it
             store.update_extended_attrs(self.repo, plan, self.job_id, extra)
-        elif plans:
-            extra = {**store.combined_attrs(plans, spec), **extra}
-            store.set_attrs(self.repo, store.root_attrs(plans[0], self.job_id, "complete", extra), "job complete")
         else:
-            store.set_attrs(self.repo, store.root_attrs(plan, self.job_id, "complete", extra), "job complete")
-        if spec.output.export_zarr:
-            self.save_state(status="exporting", message=f"exporting to {spec.zarr_path}")
-            self.activity(force=True, stage="exporting", unit=None, downloads=None,
-                          export={"done": 0, "total": None, "path": str(spec.zarr_path), "since": now_iso()})
-            self.log.info(f"exporting to {spec.zarr_path}")
-            n = store.export_zarr(self.repo, spec.zarr_path, consolidated=spec.output.consolidated, plan=plans or plan,
-                                  memory_gb=spec.download.memory_gb,
-                                  progress=lambda d, t: self.activity(
-                                      export={"done": d, "total": t, "path": str(spec.zarr_path),
-                                              "since": (self._act.get("export") or {}).get("since")}))
+            if o.keep_icechunk:
+                self._room_to_rechunk(plans or plan)
+                n = store.rechunk_repo(
+                    self.repo, plans or plan, spec.download.memory_gb, stop=self._should_stop,
+                    progress=self._phase("Rechunking the Icechunk store", spec.icechunk_path,
+                                         f"rechunking {spec.icechunk_path.name} into the {o.chunk_layout} layout"
+                                         + (" with shards" if o.sharding else ""), unit="blocks"),
+                    verify_progress=lambda d, t: self.activity(export={
+                        **(self._act.get("export") or {}), "title": "Checking the rechunked store",
+                        "done": d, "total": t}),
+                    log=self.log.info)
+                if n is None:
+                    status = {"cancel": "cancelled"}.get(self.stop_reason, "paused")
+                    self.log.info(f"stopped while rechunking ({status}); it resumes where it stopped")
+                    self.save_state(status=status, pid=None, message=f"stopped while rechunking: {self.stop_reason}")
+                    return status
+                if n:
+                    self.log.info(f"rechunked {n} variables; verified identical to the download")
+                keep_layout = store.in_job_layout(self.repo, plans or plan)
+                if keep_layout:
+                    extra["edh_layout"] = {"chunk_layout": o.chunk_layout, "sharding": o.sharding}
+            if plans:
+                extra = {**store.combined_attrs(plans, spec), **extra}
+            store.set_attrs(self.repo, store.root_attrs((plans or [plan])[0], self.job_id, "complete", extra),
+                            "job complete")
+            rewritten = chunking.units_rewrite_chunks(plans or plan)  # old chunk versions left in the history
+            if (keep_layout or rewritten) and o.prune_history and not self.state.get("pruned"):
+                self._phase("Freeing the download copy", spec.icechunk_path,
+                            "removing the download-layout copy and the per-unit history")
+                freed = store.prune_history(self.repo)
+                self.save_state(pruned=True)
+                self.log.info(f"freed {human_bytes(freed)} (download-layout copy and history)")
+        if o.export_zarr:
+            self._room_to_export(keep_layout)
+            progress = self._phase("Exporting to Zarr", spec.zarr_path, f"exporting to {spec.zarr_path}")
+            n = store.export_zarr(self.repo, spec.zarr_path, consolidated=o.consolidated, plan=plans or plan,
+                                  memory_gb=spec.download.memory_gb, progress=progress, keep_layout=keep_layout)
             self.log.info(f"exported {n} objects ({human_bytes(dir_bytes(spec.zarr_path))}); "
                           f"verified identical to the Icechunk repository")
             self.save_state(exported=True)  # from here on, a crash only has to finish the cleanup
-            if not spec.output.keep_icechunk:
+            if not o.keep_icechunk:
                 self._remove_icechunk()
         self._done()
+        return "completed"
+
+    def _check_room(self, need: float, where: Path, what: str, freed: float = 0.0) -> None:
+        """Stop with a clear message, before writing, when ``where`` has less than ``need`` bytes free (plus the
+        reserve ``min_free_gb``). ``freed``: bytes the step deletes before it writes (a stale partial copy)."""
+        p = Path(where)
+        while not p.exists() and p != p.parent:
+            p = p.parent
+        free = shutil.disk_usage(p).free + freed
+        reserve = self.spec.download.min_free_gb * 1e9
+        self.log.info(f"{what}: needs about {human_bytes(need)}, {human_bytes(free)} free on {p}")
+        if free < need + reserve:
+            raise Fatal(f"not enough free disk space to {what}: it needs about {human_bytes(need)} more "
+                        f"(plus the {human_bytes(reserve)} kept free), and {p} has {human_bytes(free)} free")
+
+    def _room_to_rechunk(self, plan) -> None:
+        """The rechunk writes a second copy of the data variables beside the download's: about the repository's
+        size when it started (recorded, so a resumed rechunk counts only what is left)."""
+        if not store.layout_changes(self.repo, plan):
+            return
+        path = self.spec.icechunk_path
+        now = dir_bytes(path)
+        start = self.state.get("rechunk_from_bytes")
+        if store.RECHUNK_BRANCH not in self.repo.list_branches() or not start:
+            start = now
+            self.save_state(rechunk_from_bytes=start)
+        self._check_room(max(0, 2 * start - now), path, "rechunk the Icechunk store")
+
+    def _room_to_export(self, keep_layout: bool) -> None:
+        """The export writes one copy of the data: the repository's size, or about half of it while the repository
+        still holds the download copy beside the rechunked one (history kept)."""
+        spec = self.spec
+        repo = dir_bytes(spec.icechunk_path)
+        both = keep_layout and spec.output.target_mode != "extend" and not self.state.get("pruned")
+        partial = spec.zarr_path.with_name(spec.zarr_path.name + ".partial")
+        self._check_room(repo / 2 if both else repo, spec.zarr_path, "export to Zarr",
+                         freed=dir_bytes(partial) if partial.exists() else 0)
 
     def _remove_icechunk(self):
-        if self.spec.icechunk_path.exists():
-            shutil.rmtree(self.spec.icechunk_path)
+        from .runner import owned_store
+
+        path = self.spec.icechunk_path
+        if not path.exists():
+            return
+        if not owned_store(path, self.job_id, self.dir):  # job files may be edited: never delete another store
+            self.log.warning(f"kept {path}: it is not a store this job made, so it is not deleted")
+            return
+        shutil.rmtree(path)
         self.log.info("removed the Icechunk repository (keep_icechunk is off)")
 
     def _done(self):
@@ -385,6 +479,7 @@ class Engine:
         plan, spec = self.plan, self.spec
         loop = asyncio.get_running_loop()
         spool = self.spool_dir()
+        self.spec.make_spool(self.job_id, self.dir)  # marked: only this folder is deleted as the spool
         spool.mkdir(parents=True, exist_ok=True)
         base = getattr(self, "unit_base", 0)  # combined jobs: where this part's units start job-wide
         done = {i - base for i in self.state["units_done"] if base <= i < base + len(plan.units)}
@@ -644,7 +739,8 @@ class Engine:
         plan = self.plan
         keepbits = self.spec.output.keepbits
         session = self.repo.writable_session("main")
-        g = zarr.open_group(session.store, mode="r+")
+        root = zarr.open_group(session.store, mode="r+")
+        stage = getattr(self, "stage_group", None)
         starts = (plan.p_start[u.k0:u.k1] - u.s) if not u.static else None
         for vp in plan.vars:
             static = vp.var.kind == "static"
@@ -652,6 +748,7 @@ class Engine:
                 continue
             if u.static and not static:
                 continue
+            g = root[stage] if stage and not static else root
             for li in (vp.level_idx or [None]):
                 lpos = () if li is None else (plan.level_pos[li],)
                 offset = getattr(self, "time_offset", 0) + plan.axis_offset  # combined: the part's place
