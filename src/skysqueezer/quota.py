@@ -5,12 +5,12 @@ makes. The user can *calibrate* the count with the "used" number shown on the ED
 accounts for requests made by other tools. Counts are shared by all jobs through a locked JSON file.
 """
 
-import fcntl
 import json
 import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from . import oscompat
 from .paths import data_dir
 
 
@@ -29,8 +29,8 @@ def next_reset(now: datetime | None = None) -> datetime:
 def _locked():
     path = data_dir() / "usage.json"
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    oscompat.lock(fd)  # before fdopen: on Windows locking moves the file position
     with os.fdopen(fd, "r+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
         try:
             raw = f.read()
             data = json.loads(raw) if raw.strip() else {}
@@ -43,7 +43,7 @@ def _locked():
         f.truncate()
         json.dump(data, f, indent=1)
         f.flush()
-        fcntl.flock(f, fcntl.LOCK_UN)
+        oscompat.unlock(fd)
 
 
 def _entry(data: dict, fp: str, month: str) -> dict:

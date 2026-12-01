@@ -38,6 +38,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - name: Import every module (catches POSIX-only imports on Windows)
+        shell: bash
+        run: >-
+          uv run python -c "import importlib, pkgutil, skysqueezer;
+          [importlib.import_module(m.name) for m in pkgutil.walk_packages(skysqueezer.__path__, 'skysqueezer.')
+          if not m.name.endswith('__main__')]"
       - run: bash packaging/build.sh
         shell: bash
         env:

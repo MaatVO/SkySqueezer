@@ -5,7 +5,6 @@ Each job lives in ``<data>/jobs/<id>/`` with ``job.json`` (spec), ``state.json``
 (``setsid``) with stdin/stdout detached, so they survive the SSH session or the web UI being closed.
 """
 
-import fcntl
 import getpass
 import os
 import re
@@ -18,6 +17,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import oscompat
 from .job import JobSpec
 from .paths import jobs_dir, shared_jobs_dir
 from .util import read_json, write_json_atomic
@@ -33,8 +33,11 @@ def file_lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)  # umask applies (group-writable when shared)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        oscompat.lock(fd)
+        try:
+            yield
+        finally:
+            oscompat.unlock(fd)
     finally:
         os.close(fd)
 
@@ -43,7 +46,7 @@ def hold_run_lock(job_dir: Path) -> int | None:
     """Taken by the worker for its whole life: a second worker of the same job cannot start. None if held."""
     fd = os.open(Path(job_dir) / "run.lock", os.O_RDWR | os.O_CREAT, 0o666)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        oscompat.lock(fd, blocking=False)
     except BlockingIOError:
         os.close(fd)
         return None
@@ -56,7 +59,8 @@ def run_lock_held(job_dir: Path) -> bool:
         return False
     fd = os.open(p, os.O_RDWR)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        oscompat.lock(fd, blocking=False)
+        oscompat.unlock(fd)
         return False
     except BlockingIOError:
         return True
@@ -72,7 +76,7 @@ def whoami() -> str:
     try:
         return getpass.getuser()
     except Exception:  # noqa: BLE001 - no name for this uid
-        return str(os.getuid())
+        return str(os.getuid()) if hasattr(os, "getuid") else "unknown"
 
 
 def absolute_paths(spec: JobSpec) -> JobSpec:
@@ -163,15 +167,7 @@ def pid_alive(pid: int | None, job_dir: Path) -> bool:
 
 def _pid_exists(pid) -> bool:
     """Whether a process exists; one of another account (a shared jobs folder) exists too."""
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except ProcessLookupError:
-        return False
+    return oscompat.pid_exists(pid)
 
 
 def status(job_dir: Path) -> dict:
@@ -242,7 +238,8 @@ def _launch(job_dir: Path) -> int:
     env = dict(os.environ)
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # the worker unpacks its own copy; it outlives the parent
     p = subprocess.Popen(_self_cmd() + ["_worker", str(job_dir)], stdin=subprocess.DEVNULL, stdout=out,
-                         stderr=subprocess.STDOUT, start_new_session=True, close_fds=True, cwd=str(job_dir), env=env)
+                         stderr=subprocess.STDOUT, close_fds=True, cwd=str(job_dir), env=env,
+                         **oscompat.detached_popen_kwargs())
     write_json_atomic(job_dir / "state.json", {**read_json(job_dir / "state.json", {}, dict),
                                                "status": "starting", "pid": p.pid, "launched_at": time.time(),
                                                "run_by": whoami()})
@@ -299,8 +296,9 @@ def stop(job_dir: Path, action: str = "pause", wait: float = 0) -> bool:
         return False
     # the worker also reads the action from control.json within seconds (the only way to reach a worker of another
     # account); the signal only makes it quicker, and goes only to a process proven to be this job's worker
+    # (not on Windows, where os.kill terminates the process at once instead of asking it to stop)
     w = worker_of(st.get("pid"), job_dir)
-    if w or (w is None and shared_jobs_dir() is None):
+    if not oscompat.WINDOWS and (w or (w is None and shared_jobs_dir() is None)):
         try:
             os.kill(st["pid"], signal.SIGTERM)
         except (PermissionError, ProcessLookupError):
