@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-from . import catalog, chunking, keys, quota, regrid, sources, store
+from . import catalog, chunking, keys, netstore, quota, regrid, sources, store
 from .aggregate import bitround, reduce_periods
 from .http import EDHClient, Fatal, QuotaReached, RequestCounter
 from .job import JobSpec
@@ -107,6 +107,7 @@ class Engine:
         self.state.setdefault("units_done", [])
         self.state.setdefault("requests_job", 0)
         self.state.setdefault("bytes_job", 0)
+        self.storage = netstore.recorded(meta)  # the network mounts the job's folders are on
         self.stop_event = threading.Event()
         self.stop_reason = None
         self.errors: list[str] = []
@@ -147,11 +148,48 @@ class Engine:
         action = self.control().get("action")
         if action in ("pause", "cancel"):
             self.request_stop(action)
+        elif self.storage and netstore.missing(self.storage):
+            self.request_stop("storage")
 
     def request_stop(self, reason: str):
         if not self.stop_event.is_set():
             self.stop_reason = reason
             self.stop_event.set()
+
+    def stopped_status(self) -> str:
+        """The job's status after a stop."""
+        return {"cancel": "cancelled", "quota": "paused_quota", "storage": "waiting_storage"}.get(
+            self.stop_reason, "paused")
+
+    def failed(self, e: Exception) -> str:
+        """Record why the run ended. Losing the network storage is not a failure: the job waits for it (``runner``)."""
+        error = f"{type(e).__name__}: {e}"
+        if self.storage and (self.stop_reason == "storage" or netstore.is_io_error(e) or netstore.lost(self.storage)):
+            self.log.warning(f"lost the output storage ({e})")
+            self.save_state(status="waiting_storage", error=error)
+            return "waiting_storage"
+        self.log.exception(f"job failed: {e}")
+        self.save_state(status="failed", pid=None, error=error)
+        return "failed"
+
+    def wait_storage(self) -> str | None:
+        """Wait for the network storage. None when it is back, else the status of a job stopped meanwhile."""
+        self.stop_event.clear()  # from here on it means a signal (pause)
+        self.stop_reason = None
+        self.log.warning("waiting for the storage: " + ", ".join(m["point"] for m in self.storage))
+        self.save_state(status="waiting_storage", pid=os.getpid(), message="", activity={})
+        if netstore.wait_back(self.storage, lambda: self.stop_event.is_set() or self.control().get("action")):
+            self.log.info("the storage is back; continuing")
+            return None
+        self.stop_reason = self.control().get("action") or self.stop_reason
+        status = self.stopped_status()
+        self.withdraw(status)
+        self.log.info(f"stopped ({status})")
+        self.save_state(status=status, pid=None, error=None, message=f"stopped: {self.stop_reason}")
+        return status
+
+    def withdraw(self, status: str) -> None:
+        """Called when a job is stopped while it waits for its storage."""
 
     # ---------------------------------------------------------------- run
     def run(self) -> str:
@@ -160,6 +198,7 @@ class Engine:
         signal.signal(signal.SIGTERM, lambda *_: self.request_stop(self.control().get("action", "pause")))
         signal.signal(signal.SIGINT, lambda *_: self.request_stop("pause"))
         try:
+            netstore.require(self.storage)
             if self._done_before():
                 return "completed"
             src = sources.require_jobs(spec.source)
@@ -188,15 +227,13 @@ class Engine:
             if self.errors:
                 raise Fatal("; ".join(self.errors[:3]))
             if self.stop_event.is_set() and len(set(self.state["units_done"])) < len(plan.units):
-                status = {"cancel": "cancelled", "quota": "paused_quota"}.get(self.stop_reason, "paused")
+                status = self.stopped_status()
                 self.log.info(f"stopped ({status}); {len(self.state['units_done'])}/{len(plan.units)} units done")
                 self.save_state(status=status, pid=None, message=f"stopped: {self.stop_reason}")
                 return status
             return self._finish()
-        except Exception as e:
-            self.log.exception(f"job failed: {e}")
-            self.save_state(status="failed", pid=None, error=f"{type(e).__name__}: {e}")
-            return "failed"
+        except Exception as e:  # noqa: BLE001
+            return self.failed(e)
         finally:
             if hasattr(self, "counter"):
                 self.counter.flush()
@@ -246,7 +283,7 @@ class Engine:
             if self.errors:
                 raise Fatal("; ".join(self.errors[:3]))
             if self.stop_event.is_set() and len(set(self.state["units_done"])) < total:
-                status = {"cancel": "cancelled", "quota": "paused_quota"}.get(self.stop_reason, "paused")
+                status = self.stopped_status()
                 self.log.info(f"stopped ({status}); {len(self.state['units_done'])}/{total} units done")
                 self.save_state(status=status, pid=None, message=f"stopped: {self.stop_reason}")
                 return status
@@ -376,7 +413,7 @@ class Engine:
                         "done": d, "total": t}),
                     log=self.log.info)
                 if n is None:
-                    status = {"cancel": "cancelled"}.get(self.stop_reason, "paused")
+                    status = self.stopped_status()
                     self.log.info(f"stopped while rechunking ({status}); it resumes where it stopped")
                     self.save_state(status=status, pid=None, message=f"stopped while rechunking: {self.stop_reason}")
                     return status

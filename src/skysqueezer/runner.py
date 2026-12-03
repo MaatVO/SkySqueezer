@@ -17,12 +17,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import oscompat
+from . import netstore, oscompat
 from .job import JobSpec
 from .paths import jobs_dir, shared_jobs_dir
 from .util import read_json, write_json_atomic
 
-ACTIVE = {"starting", "running", "waiting_quota", "exporting"}
+ACTIVE = {"starting", "running", "waiting_quota", "waiting_storage", "exporting"}
 FINISHED = {"completed", "cancelled"}
 START_GRACE = 30  # seconds a just-launched worker counts as alive before its process can be recognised
 
@@ -90,6 +90,12 @@ def absolute_paths(spec: JobSpec) -> JobSpec:
     return spec
 
 
+def _folders(spec: JobSpec) -> list[str]:
+    """Every folder the job writes to."""
+    o = spec.output
+    return [p for p in (o.directory, o.target_store, spec.download.spool_dir) if p]
+
+
 def create_job(spec: JobSpec) -> Path:
     from . import __version__
 
@@ -103,7 +109,8 @@ def create_job(spec: JobSpec) -> Path:
         d = jobs_dir() / f"{jid}-{n}"
     d.mkdir(parents=True)
     write_json_atomic(d / "job.json", {"id": d.name, "created": datetime.now().isoformat(timespec="seconds"),
-                                       "app_version": __version__, "created_by": whoami(), "spec": spec.to_dict()})
+                                       "app_version": __version__, "created_by": whoami(), "storage": netstore.needed(_folders(spec)),
+                                       "spec": spec.to_dict()})
     write_json_atomic(d / "state.json", {"status": "created", "units_done": []})
     write_json_atomic(d / "control.json", {"connections": spec.download.connections})
     return d
@@ -179,6 +186,7 @@ def status(job_dir: Path) -> dict:
     s["dir"] = str(job_dir)
     s["created"] = meta.get("created")
     s["created_by"] = meta.get("created_by")
+    s["storage"] = netstore.recorded(meta)
     s["spec"] = meta.get("spec") if isinstance(meta.get("spec"), dict) else {}
     if not s["spec"]:
         s["status"] = "unreadable"
@@ -263,12 +271,33 @@ def run_foreground(job_dir: Path, verbose: bool = False) -> str:
     try:
         log = setup_logging(job_dir, to_stdout=verbose)
         if (st.get("spec") or {}).get("source") == "cds":
-            from .sources.cds.engine import CdsEngine
-
-            return CdsEngine(job_dir, log).run()
-        return Engine(job_dir, log).run()
+            from .sources.cds.engine import CdsEngine as Engine
+        return _run_with_storage(lambda: Engine(job_dir, log))
     finally:
         os.close(lock)
+
+
+STORAGE_TRIES = 10  # runs in a row that a storage error ended without one more unit done
+
+
+def _run_with_storage(make) -> str:
+    """Run the job. When its network storage is lost, wait until it is back, then run it again: it resumes from its
+    last committed unit."""
+    tries, done = 0, -1
+    while True:
+        eng = make()
+        status = eng.run()
+        if status != "waiting_storage":
+            return status
+        n = len(eng.state["units_done"])
+        tries, done = (tries + 1 if n == done else 1), n
+        if tries > STORAGE_TRIES:
+            eng.save_state(status="failed", pid=None, message="",
+                           error=eng.state.get("error") or "the storage keeps disconnecting")
+            return "failed"
+        status = eng.wait_storage()
+        if status:
+            return status
 
 
 def set_control(job_dir: Path, **kw) -> None:

@@ -16,7 +16,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import __version__, catalog, chunking, keys, projection, quota, runner, sample, sources, store
+from . import (__version__, catalog, chunking, keys, netstore, projection, quota, runner, sample, sources, sshconfig,
+               store)
 from .gui import structure
 from .http import RequestCounter
 from .job import JobSpec, resolve_names
@@ -618,6 +619,10 @@ def job_start(spec: dict) -> dict:
         raise ValueError("the output name must be a plain file name (no slashes, not empty)")
     if not s.output.directory.strip():
         raise ValueError("choose an output directory")
+    for path in filter(None, (s.output.directory, s.output.target_store, s.download.spool_dir)):
+        gone = netstore.not_connected(path)
+        if gone:
+            raise ValueError(f"the storage {gone['host']} is not connected: connect it again in the output step")
     if not 1 <= int(s.download.connections) <= 64:
         raise ValueError("connections must be between 1 and 64")
     if src.id == sources.CDS:
@@ -659,7 +664,8 @@ def jobs_list() -> list[dict]:
     with _LOCK:
         takeovers = {k: dict(v) for k, v in _TAKEOVERS.items()}
     for j in out:
-        j["outputs_exist"] = [o for o in j.get("outputs") or [] if Path(o).exists()]
+        # os.path: Path.exists raises for a store on a network mount that died
+        j["outputs_exist"] = [o for o in j.get("outputs") or [] if os.path.exists(o)]
         j["mine"] = (j.get("run_by") or j.get("created_by") or me) == me
         if j["id"] in takeovers:
             j["takeover"] = takeovers[j["id"]]
@@ -885,26 +891,32 @@ def jobs_folder_set(path: str | None) -> dict:
     return jobs_folder()
 
 
-NETWORK_FS = {"cifs", "smb3", "smbfs", "nfs", "nfs4", "fuse.sshfs", "fuse.rclone", "9p", "afpfs", "davfs",
-              "fuse.gvfsd-fuse"}
+def storage_info(mount: dict | None = None) -> dict:
+    """What the "Connect storage" dialog needs: why it cannot work here (or None), the storages connected before, the
+    hosts of this account's SSH configuration, a local place for temporary chunks and, for a job's lost ``mount``,
+    the login to connect it again."""
+    return {"unsupported": netstore.unsupported(), "storages": netstore.listing(),
+            "hosts": [h.alias for h in sshconfig.hosts()], "tmp": netstore.local_tmp(),
+            "target": netstore.target_of(mount) if mount else None}
 
 
-def _mount_of(p: Path) -> dict:
-    """The mount holding ``p`` (longest mount point that contains it), from /proc/mounts."""
-    best = {"point": "/", "fs": "", "source": ""}
-    try:
-        lines = Path("/proc/mounts").read_text().splitlines()
-    except OSError:
-        return best
-    rp = str(p.resolve())
-    for line in lines:
-        f = line.split()
-        if len(f) < 3:
-            continue
-        point = f[1].replace("\\040", " ")
-        if (rp == point or rp.startswith(point.rstrip("/") + "/")) and len(point) >= len(best["point"]):
-            best = {"point": point, "fs": f[2], "source": f[0]}
-    return best
+def storage_connect(host: str, user: str = "", port: int = 0, folder: str = "/", password: str = "",
+                    point: str | None = None, accept: str | None = None) -> dict:
+    """Mount an SFTP storage: {point}. {fingerprint} when the server is not known yet: call again with it as
+    ``accept`` once the user trusts it."""
+    netstore.check_login(host.strip(), user.strip(), port, folder)
+    fp = netstore.check_host(host.strip(), user.strip(), int(port or 0), accept)
+    if fp:
+        return {"fingerprint": fp}
+    return netstore.connect(host, user, port, folder, password, point)
+
+
+def storage_disconnect(point: str) -> dict:
+    for j in runner.list_jobs():
+        if j.get("alive") and any(m.get("point") == point for m in j.get("storage") or []):
+            raise ValueError(f"job {j['id']} is writing to this storage: pause it first")
+    netstore.disconnect(point)
+    return {"ok": True}
 
 
 def folder_check(path: str) -> dict:
@@ -931,9 +943,9 @@ def folder_check(path: str) -> dict:
     except OSError as e:
         check("folder", False, f"cannot create it: {e.strerror or e}")
         return out
-    m = _mount_of(p)
+    m = netstore.mount_of(p)
     out["fs"], out["mount"], out["source"] = m["fs"], m["point"], m["source"]
-    out["network"] = m["fs"] in NETWORK_FS or m["fs"].startswith("fuse.")
+    out["network"] = netstore.is_network(m["fs"])
     try:
         u = sh.disk_usage(p)
         out["free_gb"], out["total_gb"] = u.free / 1e9, u.total / 1e9
@@ -976,4 +988,5 @@ METHODS = {f.__name__: f for f in (
     hello, sources_list, keys_list, key_status, key_add, key_test, key_remove, key_default, key_set_quota, key_calibrate,
     collections, datasets, cds_describe, cds_check, cds_options, cds_plan, dataset_load, plan, sample_run, job_start, jobs_list, job_resume, job_stop,
     job_connections, job_inflight, job_requests, job_delete, job_log, store_structure, store_inspect, list_dirs,
-    param_info, job_takeover, jobs_folder, jobs_folder_set, folder_check)}
+    param_info, job_takeover, jobs_folder, jobs_folder_set, folder_check, storage_info, storage_connect,
+    storage_disconnect)}

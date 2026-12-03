@@ -38,9 +38,10 @@ STRUCT_KEYS = ("id", "status", "alive", "error", "outputs", "outputs_exist", "sp
                "takeover")
 STATUS_COLOR = {"running": "positive", "starting": "positive", "exporting": "positive", "completed": "positive",
                 "failed": "negative", "interrupted": "negative", "unreadable": "negative", "paused": "grey-6",
-                "paused_quota": "warning", "waiting_quota": "warning", "cancelled": "grey-6", "created": "grey-6"}
+                "paused_quota": "warning", "waiting_quota": "warning", "waiting_storage": "negative",
+                "cancelled": "grey-6", "created": "grey-6"}
 # Jobs list order and summary line: (singular, plural, statuses), most urgent first
-JOB_GROUPS = (("needs attention", "need attention", {"failed", "interrupted", "unreadable"}),
+JOB_GROUPS = (("needs attention", "need attention", {"failed", "interrupted", "unreadable", "waiting_storage"}),
               ("running", "running", {"starting", "running", "exporting"}),
               ("waiting for quota", "waiting for quota", {"waiting_quota", "paused_quota"}),
               ("stopped", "stopped", {"paused", "created", "cancelled"}),
@@ -50,6 +51,7 @@ JOB_GROUP_STOPPED = 3  # where a status the groups don't know is counted
 STATUS_ICON = {"starting": "hourglass_top", "running": "downloading", "exporting": "output", "completed": "check_circle",
                "failed": "error", "interrupted": "report", "unreadable": "help", "paused": "pause_circle",
                "paused_quota": "pause_circle", "waiting_quota": "schedule", "cancelled": "cancel",
+               "waiting_storage": "link_off",
                "created": "radio_button_unchecked"}
 
 
@@ -75,7 +77,8 @@ def job_percent(done: int, total: int) -> str:
     return "100%" if done >= total else f"{math.floor(1000 * done / total) / 10:.1f}%"
 
 
-STATUS_LABEL = {"waiting_quota": "Waiting for quota", "paused_quota": "Paused at quota limit"}
+STATUS_LABEL = {"waiting_quota": "Waiting for quota", "paused_quota": "Paused at quota limit",
+                "waiting_storage": "Waiting for storage"}
 
 
 def job_status_label(status: str) -> str:
@@ -125,6 +128,12 @@ def is_cds(s: dict) -> bool:
 def job_note(s: dict, done: int, total: int) -> str:
     """What happened to a stopped job and what to do next. Running jobs report through their own progress message."""
     st = s.get("status")
+    if st == "waiting_storage":
+        where = ", ".join(m["point"] for m in s.get("storage") or [])
+        again = ("" if any(m.get("fs", "").startswith("fuse.sshfs") for m in s.get("storage") or []) else
+                 " If it stays away, ask the server's admin to mount it again.")
+        return (f"The output storage{f' ({where})' if where else ''} is disconnected. The job continues by itself when "
+                f"it is back.{again}")
     if is_cds(s):
         what = "units are committed" if s.get("units_total") else "files are downloaded"
         committed = f"{done:,} of {total:,} {what} and safe." if done and total else ""
@@ -1102,9 +1111,12 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                 ui.input("Directory (on the server)").bind_value(f, "directory").classes("grow")
                                 ui.button(icon="folder_open", on_click=lambda: later(pick_folder)).props(
                                     'flat round aria-label="Choose a folder on the server"').tooltip("choose a folder")
+                                ui.button(icon="lan", on_click=lambda: later(storage_dialog)).props(
+                                    'flat round aria-label="Connect network storage"').tooltip(
+                                    "connect network storage, e.g. a NAS (SFTP)")
                                 ui.button(icon="fact_check", on_click=lambda: later(check_folder)).props(
                                     'flat round aria-label="Check the folder"').tooltip(
-                                    "check that jobs can write here (e.g. a NAS mounted on the server)")
+                                    "check that jobs can write here (writes and deletes a few small files)")
                             ui.input("Name").bind_value(f, "name").classes("w-64")
                             fmt_select = with_tip(ui.select({"zarr": "Zarr", "both": "Zarr + Icechunk", "icechunk": "Icechunk only"},
                                                label="Format").bind_value(f, "out_format").classes("w-48"),
@@ -3189,7 +3201,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if st == "waiting_quota":
             r = next_reset()
             kpi("Resumes", f"{r.day} {r:%b}", f"after {r:%H:%M} UTC")
-        elif st in ACTIVE:
+        elif st in ACTIVE and st != "waiting_storage":
             kpi("Speed", f"{human_bytes(s.get('rate_bps') or 0)}/s", f"{s.get('req_rate') or 0:.1f} req/s")
             kpi("Temporary files", human_bytes(s.get("spool_bytes") or 0))
         if st == "completed":
@@ -3204,7 +3216,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if s.get("units_total"):
             kpi("Units", f"{len(s.get('units_done', [])):,}/{s['units_total']:,}", "committed")
         kpi("Requests", f"{got:,}/{total:,}", "downloaded")
-        if st in ACTIVE:
+        if st in ACTIVE and st != "waiting_storage":
             kpi("On the CDS", f"{s.get('cds_waiting') or 0} waiting · {s.get('cds_running') or 0} running",
                 f"up to {s.get('cds_inflight_cap') or '?'} at once")
             wait = s.get("cds_oldest_wait_s")
@@ -3327,6 +3339,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
                         ui.button("Take over", icon="swap_horiz", on_click=lambda s=s: choose_key(s, takeover=True)).props(
                             "unelevated no-caps").classes("edh-primary-btn").tooltip(
                             "pause this job and continue it with one of your keys (e.g. its key is out of requests)")
+                    sftp = next((m for m in s.get("storage") or [] if m.get("fs", "").startswith("fuse.sshfs")), None)
+                    if st == "waiting_storage" and sftp:
+                        ui.button("Connect storage", icon="lan", on_click=lambda m=sftp: storage_dialog(m)).props(
+                            "unelevated no-caps").classes("edh-primary-btn")
                     if s.get("alive"):
                         ui.button("Pause", icon="pause", on_click=lambda d=d: act(
                             "job_stop", "pausing after the current unit", jid=d, action="pause")).props(
@@ -3346,7 +3362,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                         ui.button("Structure", icon="account_tree", on_click=lambda j=s["id"]: toggle_struct(j)).props(
                             f"{'unelevated color=primary' if shown else 'outline color=primary'} no-caps")
                 with ui.row().classes("gap-2 items-center"):  # always here, in the same place
-                    if s.get("alive") and st != "waiting_quota":
+                    if s.get("alive") and st not in ("waiting_quota", "waiting_storage"):
                         _connections_menu(s, d, spec)
                     if not s.get("alive"):
                         ui.button(icon="delete_outline", on_click=lambda d=d: confirm(
@@ -3499,6 +3515,111 @@ def build_page(be, local: bool = False, embedded: bool = False):
             with ui.row().classes("justify-end w-full gap-2"):
                 ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
                 ui.button("Save", on_click=save).props("unelevated no-caps").classes("edh-primary-btn")
+        dlg.open()
+
+    async def storage_dialog(mount: dict | None = None):
+        """Mount an SFTP storage on the machine that does the work, for the output folder. ``mount``: the lost mount
+        of a job, to connect again at the same place."""
+        info = await call("storage_info", mount=mount)
+        if info is None:
+            return
+        form = {"host": "", "user": "", "port": None, "folder": "/", "password": "", "accept": None,
+                "tmp": not f.get("spool_dir")}
+        old: dict = {}  # a storage connected before: mounted at the same place again
+
+        def fill(r):
+            old.clear()
+            old.update(r)
+            form.update(host=r["host"], user=r["user"], port=r["port"] or None, folder=r["folder"])
+
+        if mount:
+            fill(info["target"])
+
+        with dialog_host, ui.dialog() as dlg, ui.card().classes("edh-card gap-3").style("width:min(560px,94vw)"):
+            ui.label("Connect network storage").classes("edh-title").props("role=heading aria-level=2")
+            if info["unsupported"]:
+                why = info["unsupported"]
+                ui.label(why[0].upper() + why[1:] + ".").classes("text-body2 text-warning")
+            else:
+                ui.label("A NAS or server you reach over SFTP becomes a folder that jobs can write to. No admin rights "
+                         "needed.").classes("edh-muted text-body2")
+
+            async def use(point):
+                dlg.close()
+                f["directory"] = point
+                if form["tmp"] and info["tmp"] and not f.get("spool_dir"):
+                    f["spool_dir"] = info["tmp"]["path"]
+                await pick_folder()  # the shared folder itself is rarely where the data goes
+
+            async def drop(r):
+                if await call("storage_disconnect", point=r["point"]) is not None:
+                    ui.notify(f"{r['host']} disconnected", type="positive")
+                    dlg.close()
+
+            if not mount:
+                for r in info["storages"]:
+                    with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                        ui.icon("lan" if r["mounted"] else "link_off", color="positive" if r["mounted"] else "grey-6")
+                        ui.label(f"{r['host']}:{r['folder']}").classes("grow min-w-0 break-all text-body2")
+                        if r["mounted"]:
+                            ui.button("Use", on_click=lambda r=r: use(r["point"])).props("flat dense no-caps")
+                            ui.button("Disconnect", on_click=lambda r=r: drop(r)).props("flat dense no-caps color=grey-5")
+                        elif not info["unsupported"]:
+                            ui.button("Connect again", on_click=lambda r=r: fill(r)).props("flat dense no-caps")
+
+            async def go():
+                if not (form["host"] or "").strip():
+                    ui.notify("enter the storage's host name", type="warning")
+                    return
+                again = mount or (form["host"], form["folder"]) == (old.get("host"), old.get("folder"))
+                btn.props("loading")
+                try:
+                    r = await be.call("storage_connect", host=form["host"], user=form["user"] or "",
+                                      port=int(form["port"] or 0), folder=form["folder"] or "/",
+                                      password=form["password"] or "", point=old.get("point") if again else None,
+                                      accept=form["accept"])
+                except BackendError as e:
+                    ui.notify(str(e), type="negative", multi_line=True)
+                    return
+                finally:
+                    btn.props(remove="loading")
+                if r.get("fingerprint"):
+                    form["accept"] = r["fingerprint"]
+                    trust.text = (f"First connection to {form['host']}. Its host key is {r['fingerprint']}. Connect only "
+                                  "if this is your storage.")
+                    trust.set_visibility(True)
+                    btn.text = "Trust and connect"
+                    return
+                form["password"] = ""
+                if mount:
+                    dlg.close()
+                    ui.notify("storage connected: the job continues within a few seconds", type="positive")
+                    await refresh_jobs()
+                else:
+                    ui.notify("storage connected: choose the output folder", type="positive")
+                    await use(r["point"])
+
+            if not info["unsupported"]:
+                with ui.row().classes("w-full gap-3 no-wrap"):
+                    ui.input("Host", placeholder="nas.example.org", autocomplete=info["hosts"]).bind_value(
+                        form, "host").classes("grow")
+                    ui.number("Port", placeholder="22", min=1, max=65535, format="%d").bind_value(form, "port").classes("w-20")
+                with ui.row().classes("w-full gap-3 no-wrap"):
+                    ui.input("User", placeholder="as in the SSH configuration").bind_value(form, "user").classes("grow")
+                    ui.input("Shared folder", placeholder="/").bind_value(form, "folder").classes("grow")
+                pw = ui.input("Password", password=True, password_toggle_button=True).bind_value(
+                    form, "password").classes("w-full").props('autocomplete=off hint="Empty: log in with an SSH key. '
+                                                              'Never saved to disk"')
+                if info["tmp"] and not mount and not f.get("spool_dir"):
+                    ui.checkbox(f"Keep temporary files on the local disk, which is faster ({info['tmp']['path']}, "
+                                f"{info['tmp']['free_gb']:,.0f} GB free)").bind_value(form, "tmp")
+                trust = ui.label().classes("text-body2 text-warning break-all")
+                trust.set_visibility(False)
+            with ui.row().classes("justify-end w-full gap-2"):
+                ui.button("Close", on_click=dlg.close).props("flat no-caps")
+                if not info["unsupported"]:
+                    btn = ui.button("Connect", on_click=go).props("unelevated no-caps").classes("edh-primary-btn")
+                    pw.on("keydown.enter", go)
         dlg.open()
 
     async def check_folder():

@@ -69,13 +69,31 @@ downloads. The app still guards your account against a job file that was tampere
 
 The job card shows who started a job and who runs it.
 
-## 2. Output on the NAS (SMB)
+## 2. Output on the NAS
+
+There are two ways: connect it from the app over SFTP (no root, one person) or mount it over SMB (root, everyone).
+
+### From the app, over SFTP
+
+In step 5, the network icon next to the output directory opens **Connect network storage**. Enter the login you use
+for SFTP; the server mounts the shared folder for your account with `sshfs`, and you choose the output folder in it.
+On Debian and Ubuntu the app fetches `sshfs` itself when it is missing; elsewhere an admin installs it. It needs a
+Linux server with FUSE (`fuse3`).
+
+- The password is never written to disk. `sshfs` keeps it in memory, to reconnect by itself after a network problem.
+- If the storage goes away, the job shows **Waiting for storage** and continues by itself once it is back. After a
+  reboot of the server, **Resume** the job, then click **Connect storage** on its card.
+- The mount belongs to your account: a colleague cannot resume a job that writes to it. Use SMB for that.
+
+Jobs also wait for a storage mounted over SMB or NFS, instead of writing to the server's own disk.
+
+### For everyone, over SMB
 
 A NAS that offers SMB (e.g. a Synology with its SMB service on) is mounted on the server once. The app
 then sees an ordinary folder, e.g. `/mnt/nas/data`, and you choose it (or a folder inside it) as the job's
 output directory.
 
-### Setup (root, once)
+#### Setup (root, once)
 
 ```bash
 apt install cifs-utils                 # Debian/Ubuntu; dnf install cifs-utils on RHEL/Fedora

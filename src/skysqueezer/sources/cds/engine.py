@@ -36,7 +36,7 @@ import numpy as np
 import pandas as pd
 import zarr
 
-from ... import keys, regrid, store
+from ... import keys, netstore, regrid, store
 from ...aggregate import reduce_periods
 from ...engine import TAGS, Engine, dir_bytes, now_iso
 from ...http import Fatal
@@ -182,6 +182,7 @@ class CdsEngine(Engine):
         signal.signal(signal.SIGTERM, lambda *_: self.request_stop(self.control().get("action", "pause")))
         signal.signal(signal.SIGINT, lambda *_: self.request_stop("pause"))
         try:
+            netstore.require(self.storage)
             if self._done_before():
                 return "completed"
             if spec.output.target_mode == "extend":
@@ -230,7 +231,7 @@ class CdsEngine(Engine):
             if self.errors:
                 raise Fatal("; ".join(self.errors[:3]))
             if self.stop_event.is_set() and not self._all_done():
-                status = {"cancel": "cancelled"}.get(self.stop_reason, "paused")
+                status = self.stopped_status()
                 self.log.info(f"stopped ({status})")
                 self.save_state(status=status, pid=None, message=f"stopped: {self.stop_reason}")
                 return status
@@ -242,9 +243,14 @@ class CdsEngine(Engine):
                 return self._finish()
             return "completed"
         except Exception as e:  # noqa: BLE001
-            self.log.exception(f"job failed: {e}")
-            self.save_state(status="failed", pid=None, error=f"{type(e).__name__}: {e}")
-            return "failed"
+            return self.failed(e)
+
+    def withdraw(self, status: str) -> None:
+        if status == "cancelled":
+            try:
+                dismiss_waiting(self.dir)
+            except Exception as e:  # noqa: BLE001 - an unreachable CDS must not block the cancel
+                self.log.warning(f"could not withdraw the requests waiting on the CDS: {e}")
 
     def _open_output(self):
         """The output of an earlier run (resume), with its repository; None on a first run."""
@@ -979,7 +985,7 @@ class CdsEngine(Engine):
             if u.index in done:
                 continue
             if self.stop_event.is_set():
-                status = {"cancel": "cancelled"}.get(self.stop_reason, "paused")
+                status = self.stopped_status()
                 self.log.info(f"stopped ({status})")
                 self.save_state(status=status, pid=None, message=f"stopped: {self.stop_reason}")
                 return status
