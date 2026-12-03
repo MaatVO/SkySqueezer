@@ -366,7 +366,7 @@ def delete(job_dir: Path, outputs: bool = False) -> None:
     if spec:  # temporary chunks live outside the job folder
         spec.remove_spool(job_dir.name, job_dir)
     if outputs and spec:
-        for p in (spec.icechunk_path, spec.zarr_path):
+        for p in (p for s in spec.stores() for p in (s.icechunk_path, s.zarr_path)):
             if p.exists() and owned_store(p, job_dir.name, job_dir):
                 shutil.rmtree(p)
     shutil.rmtree(job_dir)

@@ -145,7 +145,13 @@ def from_grid(kind: str, lat, lon, attrs: dict | None = None) -> dict:
         p["domain"] = [float(np.nanmin(x)), float(np.nanmin(y)), float(np.nanmax(x)), float(np.nanmax(y))]
         p["outline"] = lcc_outline(p)
         return p
-    return {"kind": "latlon", "outline": _edge_ring(lat, lon)}
+    return {"kind": "latlon", "outline": _edge_ring(lat, lon), "curvilinear": True}
+
+
+def rectangular(p: dict | None) -> bool:
+    """Whether the grid has one latitude per row and one longitude per column (the kind that can be regridded)."""
+    p = p or latlon()
+    return p["kind"] == "latlon" and not p.get("curvilinear")
 
 
 def regional_extent(lat, lon) -> list[float] | None:

@@ -21,20 +21,22 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import zarr
 
-from . import catalog, chunking, keys, quota, sources, store
+from . import catalog, chunking, keys, quota, regrid, sources, store
 from .aggregate import bitround, reduce_periods
 from .http import EDHClient, Fatal, QuotaReached, RequestCounter
 from .job import JobSpec
-from .planner import Plan, Unit, VarPlan, combined_summary
+from .planner import Plan, Unit, VarPlan, combined_summary, store_plans
 from .util import human_bytes, read_json, write_json_atomic
 
 MAX_CONNECTIONS = 64
+TAGS = ("", "_regridded")  # ends of the state flags of a job's first and second store (``JobSpec.stores``)
 
 
 def now_iso() -> str:
@@ -76,7 +78,18 @@ def dir_bytes(path: Path) -> int:
     return total
 
 
+@dataclass
+class Store:
+    """One store a job writes, while it is finished."""
+    spec: JobSpec  # its own paths and grid
+    plans: list  # one per dataset (several in a combined job)
+    repo: object
+    tag: str
+
+
 class Engine:
+    copy_repo = None  # the regridded copy's repository, when the job saves both grids
+
     def __init__(self, job_dir: Path, log: logging.Logger | None = None):
         self.dir = Path(job_dir)
         meta = read_json(self.dir / "job.json", None, dict)
@@ -147,11 +160,7 @@ class Engine:
         signal.signal(signal.SIGTERM, lambda *_: self.request_stop(self.control().get("action", "pause")))
         signal.signal(signal.SIGINT, lambda *_: self.request_stop("pause"))
         try:
-            if self.state.get("exported") and spec.zarr_path.exists() and spec.output.target_mode != "extend":
-                # crashed after the export (e.g. while removing the repository): nothing left to download
-                if not spec.output.keep_icechunk:
-                    self._remove_icechunk()
-                self._done()
+            if self._done_before():
                 return "completed"
             src = sources.require_jobs(spec.source)
             key = keys.get_key(spec.download.key, src.id)
@@ -227,7 +236,8 @@ class Engine:
         for i, p in enumerate(plans):
             self.part, self.plan, self.unit_base = i, p, bases[i]
             if i and not extend:
-                store.add_part(self.repo, p, self.job_id, i)
+                for repo, view in zip(self._repos(), store_plans(p)):
+                    store.add_part(repo, view, self.job_id, i)
             done = {u for u in self.state["units_done"] if bases[i] <= u < bases[i] + len(p.units)}
             if len(done) < len(p.units):
                 self.log.info(f"part {i + 1}/{len(plans)}: {p.spec.dataset} ({', '.join(spec.parts[i].variables)})")
@@ -241,6 +251,25 @@ class Engine:
                 self.save_state(status=status, pid=None, message=f"stopped: {self.stop_reason}")
                 return status
         return self._finish()
+
+    def _exported(self, tag: str, spec: JobSpec) -> bool:
+        return bool(self.state.get("exported" + tag)) and spec.zarr_path.exists() \
+            and spec.output.target_mode != "extend"
+
+    def _done_before(self) -> bool:
+        """Finish a job that crashed after its last export (e.g. while removing a repository): nothing is left to
+        download. False when there is."""
+        stores = self.spec.stores()
+        if not all(self._exported(tag, s) for tag, s in zip(TAGS, stores)):
+            return False
+        for s in stores:
+            if not s.output.keep_icechunk:
+                self._remove_icechunk(s)
+        self._done()
+        return True
+
+    def _repos(self) -> list:
+        return [r for r in (self.repo, self.copy_repo) if r is not None]
 
     def _open_repo(self):
         path = self.spec.icechunk_path
@@ -265,20 +294,27 @@ class Engine:
             self.repo = repo
             return
 
+        repos = [None if self._exported(tag, p.spec) else self._open_store(p)  # None: finished before a crash
+                 for tag, p in zip(TAGS, store_plans(self.plan))]
+        self.time_offset = 0
+        self.repo, self.copy_repo = (*repos, None)[:2]
+
+    def _open_store(self, plan):
+        """The repository of one store: created, or the one this job already writes."""
+        path = plan.spec.icechunk_path
         repo = store.open_repo(path)
         if repo is None:
             if path.exists() and any(path.iterdir()):
                 raise Fatal(f"{path} exists and is not an Icechunk repository; choose another output name")
             self.log.info(f"creating Icechunk repository {path}")
-            repo = store.create_repo(path, self.plan, self.job_id)
+            repo = store.create_repo(path, plan, self.job_id)
             self.save_state(units_done=[])
         else:
             g = zarr.open_group(repo.readonly_session("main").store, mode="r")
             if g.attrs.get("edh_job_id") != self.job_id:
                 raise Fatal(f"{path} belongs to another job ({g.attrs.get('edh_job_id')}); choose another output name")
             self.log.info(f"resuming into {path}")
-        self.time_offset = 0
-        self.repo = repo
+        return repo
 
     def _phase(self, title: str, path, message: str, unit: str = "objects"):
         """Show a finishing step on the job card (``status`` exporting); returns its progress callback."""
@@ -297,27 +333,41 @@ class Engine:
         return self.stop_event.is_set()
 
     def _finish(self) -> str:
-        plan, spec = self.plan, self.spec
+        views = [store_plans(p) for p in getattr(self, "plans", None) or [self.plan]]
+        for k, (tag, spec, repo) in enumerate(zip(TAGS, self.spec.stores(), (self.repo, self.copy_repo))):
+            if repo is None:  # finished before a crash, maybe not cleaned up
+                if not spec.output.keep_icechunk:
+                    self._remove_icechunk(spec)
+                continue
+            status = self._finish_store(Store(spec, [v[k] for v in views], repo, tag))
+            if status:
+                return status
+        self._done()
+        return "completed"
+
+    def _finish_store(self, st: Store) -> str | None:
+        """Rechunk and export one store. Returns the job's status when it was asked to stop meanwhile."""
+        spec, plan, repo = st.spec, st.plans[0], st.repo
         o = spec.output
         extra = {"edh_requests": self.state["requests_job"], "edh_bytes_downloaded": self.state["bytes_job"],
                  "edh_completed": now_iso()}
-        plans = getattr(self, "plans", None)
+        plans = st.plans if spec.combined else None
         keep_layout = False
         if o.target_mode == "extend":
-            ext = store.extension_done(self.repo, self.job_id) or {}
+            ext = store.extension_done(repo, self.job_id) or {}
             if ext.get("staged") and not ext.get("merged"):
-                n = store.merge_extension(self.repo, self.job_id, spec.download.memory_gb, progress=self._phase(
+                n = store.merge_extension(repo, self.job_id, spec.download.memory_gb, progress=self._phase(
                     "Merging the new period", spec.icechunk_path,
                     "merging the new period into the store's layout", unit="blocks"))
                 self.log.info(f"merged the new period ({n:,} blocks)")
-            g = zarr.open_group(self.repo.readonly_session("main").store, mode="r")
+            g = zarr.open_group(repo.readonly_session("main").store, mode="r")
             keep_layout = "edh_layout" in g.attrs  # rechunked when made: the companion Zarr copies it
-            store.update_extended_attrs(self.repo, plan, self.job_id, extra)
+            store.update_extended_attrs(repo, plan, self.job_id, extra)
         else:
             if o.keep_icechunk:
-                self._room_to_rechunk(plans or plan)
+                self._room_to_rechunk(st)
                 n = store.rechunk_repo(
-                    self.repo, plans or plan, spec.download.memory_gb, stop=self._should_stop,
+                    repo, plans or plan, spec.download.memory_gb, stop=self._should_stop,
                     progress=self._phase("Rechunking the Icechunk store", spec.icechunk_path,
                                          f"rechunking {spec.icechunk_path.name} into the {o.chunk_layout} layout"
                                          + (" with shards" if o.sharding else ""), unit="blocks"),
@@ -332,32 +382,31 @@ class Engine:
                     return status
                 if n:
                     self.log.info(f"rechunked {n} variables; verified identical to the download")
-                keep_layout = store.in_job_layout(self.repo, plans or plan)
+                keep_layout = store.in_job_layout(repo, plans or plan)
                 if keep_layout:
                     extra["edh_layout"] = {"chunk_layout": o.chunk_layout, "sharding": o.sharding}
             if plans:
                 extra = {**store.combined_attrs(plans, spec), **extra}
-            store.set_attrs(self.repo, store.root_attrs((plans or [plan])[0], self.job_id, "complete", extra),
+            store.set_attrs(repo, store.root_attrs((plans or [plan])[0], self.job_id, "complete", extra),
                             "job complete")
             rewritten = chunking.units_rewrite_chunks(plans or plan)  # old chunk versions left in the history
-            if (keep_layout or rewritten) and o.prune_history and not self.state.get("pruned"):
+            if (keep_layout or rewritten) and o.prune_history and not self.state.get("pruned" + st.tag):
                 self._phase("Freeing the download copy", spec.icechunk_path,
                             "removing the download-layout copy and the per-unit history")
-                freed = store.prune_history(self.repo)
-                self.save_state(pruned=True)
+                freed = store.prune_history(repo)
+                self.save_state(**{"pruned" + st.tag: True})
                 self.log.info(f"freed {human_bytes(freed)} (download-layout copy and history)")
         if o.export_zarr:
-            self._room_to_export(keep_layout)
+            self._room_to_export(st, keep_layout)
             progress = self._phase("Exporting to Zarr", spec.zarr_path, f"exporting to {spec.zarr_path}")
-            n = store.export_zarr(self.repo, spec.zarr_path, consolidated=o.consolidated, plan=plans or plan,
+            n = store.export_zarr(repo, spec.zarr_path, consolidated=o.consolidated, plan=plans or plan,
                                   memory_gb=spec.download.memory_gb, progress=progress, keep_layout=keep_layout)
             self.log.info(f"exported {n} objects ({human_bytes(dir_bytes(spec.zarr_path))}); "
                           f"verified identical to the Icechunk repository")
-            self.save_state(exported=True)  # from here on, a crash only has to finish the cleanup
+            self.save_state(**{"exported" + st.tag: True})  # from here on, a crash only has to finish the cleanup
             if not o.keep_icechunk:
-                self._remove_icechunk()
-        self._done()
-        return "completed"
+                self._remove_icechunk(spec)
+        return None
 
     def _check_room(self, need: float, where: Path, what: str, freed: float = 0.0) -> None:
         """Stop with a clear message, before writing, when ``where`` has less than ``need`` bytes free (plus the
@@ -372,33 +421,33 @@ class Engine:
             raise Fatal(f"not enough free disk space to {what}: it needs about {human_bytes(need)} more "
                         f"(plus the {human_bytes(reserve)} kept free), and {p} has {human_bytes(free)} free")
 
-    def _room_to_rechunk(self, plan) -> None:
+    def _room_to_rechunk(self, st: Store) -> None:
         """The rechunk writes a second copy of the data variables beside the download's: about the repository's
         size when it started (recorded, so a resumed rechunk counts only what is left)."""
-        if not store.layout_changes(self.repo, plan):
+        if not store.layout_changes(st.repo, st.plans):
             return
-        path = self.spec.icechunk_path
+        path = st.spec.icechunk_path
         now = dir_bytes(path)
-        start = self.state.get("rechunk_from_bytes")
-        if store.RECHUNK_BRANCH not in self.repo.list_branches() or not start:
+        start = self.state.get("rechunk_from_bytes" + st.tag)
+        if store.RECHUNK_BRANCH not in st.repo.list_branches() or not start:
             start = now
-            self.save_state(rechunk_from_bytes=start)
+            self.save_state(**{"rechunk_from_bytes" + st.tag: start})
         self._check_room(max(0, 2 * start - now), path, "rechunk the Icechunk store")
 
-    def _room_to_export(self, keep_layout: bool) -> None:
+    def _room_to_export(self, st: Store, keep_layout: bool) -> None:
         """The export writes one copy of the data: the repository's size, or about half of it while the repository
         still holds the download copy beside the rechunked one (history kept)."""
-        spec = self.spec
+        spec = st.spec
         repo = dir_bytes(spec.icechunk_path)
-        both = keep_layout and spec.output.target_mode != "extend" and not self.state.get("pruned")
+        both = keep_layout and spec.output.target_mode != "extend" and not self.state.get("pruned" + st.tag)
         partial = spec.zarr_path.with_name(spec.zarr_path.name + ".partial")
         self._check_room(repo / 2 if both else repo, spec.zarr_path, "export to Zarr",
                          freed=dir_bytes(partial) if partial.exists() else 0)
 
-    def _remove_icechunk(self):
+    def _remove_icechunk(self, spec: JobSpec):
         from .runner import owned_store
 
-        path = self.spec.icechunk_path
+        path = spec.icechunk_path
         if not path.exists():
             return
         if not owned_store(path, self.job_id, self.dir):  # job files may be edited: never delete another store
@@ -413,7 +462,7 @@ class Engine:
         if hasattr(self, "_act_lock"):
             with self._act_lock:
                 self._act = {"stage": "done"}
-        outputs = [str(p) for p in (spec.icechunk_path, spec.zarr_path) if p.exists()]
+        outputs = [str(p) for s in spec.stores() for p in (s.icechunk_path, s.zarr_path) if p.exists()]
         self.save_state(status="completed", pid=None, finished_at=now_iso(), message="done", outputs=outputs,
                         output_bytes=sum(dir_bytes(Path(p)) for p in outputs), eta_s=0, activity={"stage": "done"})
         self.log.info(f"completed: {outputs}")
@@ -738,8 +787,12 @@ class Engine:
     def _process_unit(self, u: Unit, pool: ThreadPoolExecutor):
         plan = self.plan
         keepbits = self.spec.output.keepbits
-        session = self.repo.writable_session("main")
-        root = zarr.open_group(session.store, mode="r+")
+        sessions = [r.writable_session("main") for r in self._repos()]
+        roots = [zarr.open_group(s.store, mode="r+") for s in sessions]
+        save = plan.spec.regrid.save
+        original = None if save == "regridded" else roots[0]  # the store of each grid, when it is saved
+        regridded = None if save == "original" else roots[-1]
+        new_plan = store_plans(plan)[-1]
         stage = getattr(self, "stage_group", None)
         starts = (plan.p_start[u.k0:u.k1] - u.s) if not u.static else None
         for vp in plan.vars:
@@ -748,7 +801,7 @@ class Engine:
                 continue
             if u.static and not static:
                 continue
-            g = root[stage] if stage and not static else root
+            g, new = (r[stage] if r is not None and stage and not static else r for r in (original, regridded))
             for li in (vp.level_idx or [None]):
                 lpos = () if li is None else (plan.level_pos[li],)
                 offset = getattr(self, "time_offset", 0) + plan.axis_offset  # combined: the part's place
@@ -759,15 +812,32 @@ class Engine:
                         out = arr if static else reduce_periods(arr, starts, stat)
                         g[name][(*tsl, *lpos, slice(None))] = self._encode(out, keepbits)
                     continue
+                acc = None
+                if new is not None:  # the new cells are complete once every group they touch is in
+                    acc = regrid.Accumulator(plan.regrid, [plan.lat_idx[self._group_pos(vp, grp)[0]] for grp in vp.groups],
+                                             new_plan.out_chunks(vp)[-2], () if static else (u.span,))
+
+                def write(k, result, g=g, new=new, acc=acc, vp=vp, tsl=tsl, lpos=lpos, static=static):
+                    *group, part = result
+                    if g is not None and len(group[0]) and len(group[1]):
+                        self._write_group(g, vp, group, tsl, lpos, keepbits)
+                    for rows, values in acc.add(k, part) if acc else ():
+                        for stat, name in zip(vp.stats, vp.out_names):
+                            out = values if static else reduce_periods(values, starts, stat)
+                            new[name][(*tsl, *lpos, rows, slice(None))] = self._encode(out, keepbits)
+
                 futures = deque()
                 window = (pool._max_workers or 2) + 1
-                for grp in vp.groups:
-                    futures.append(pool.submit(self._compute_group, u, vp, li, grp, starts))
+                for k, grp in enumerate(vp.groups):
+                    futures.append((k, pool.submit(self._compute_group, u, vp, li, grp, starts)))
                     if len(futures) >= window:
-                        self._write_group(g, vp, futures.popleft().result(), tsl, lpos, keepbits)
+                        k0, f = futures.popleft()
+                        write(k0, f.result())
                 while futures:
-                    self._write_group(g, vp, futures.popleft().result(), tsl, lpos, keepbits)
-        session.commit(f"unit {u.index}: {self._unit_label(u)}", metadata={"unit": u.index})
+                    k0, f = futures.popleft()
+                    write(k0, f.result())
+        for session in sessions:  # a crash in between repeats the unit, which writes the same values again
+            session.commit(f"unit {u.index}: {self._unit_label(u)}", metadata={"unit": u.index})
 
     def _time_chunks(self, u: Unit, vp: VarPlan):
         for t in range(u.s // vp.tc, (u.e - 1) // vp.tc + 1):
@@ -793,13 +863,19 @@ class Engine:
                 arr[o0:o1, sel] = ch[c0:c1][:, rl, cl]
         return arr
 
-    def _compute_group(self, u: Unit, vp: VarPlan, li, grp, starts):
-        plan = self.plan
-        static = vp.var.kind == "static"
+    def _group_pos(self, vp: VarPlan, grp) -> tuple[np.ndarray, np.ndarray]:
+        """Which of the rows and columns read are in a group of tiles."""
         rows_t = sorted({ty for ty, _ in grp})
         cols_t = sorted({tx for _, tx in grp})
-        rpos = np.where(np.isin(plan.lat_idx // vp.cy, rows_t))[0]
-        cpos = np.where(np.isin(plan.lon_idx // vp.cx, cols_t))[0]
+        return (np.where(np.isin(self.plan.lat_idx // vp.cy, rows_t))[0],
+                np.where(np.isin(self.plan.lon_idx // vp.cx, cols_t))[0])
+
+    def _compute_group(self, u: Unit, vp: VarPlan, li, grp, starts):
+        """One group of tiles: (rows, columns, values per statistic) for the original grid's store, and what it adds
+        to the regridded one."""
+        plan = self.plan
+        static = vp.var.kind == "static"
+        rpos, cpos = self._group_pos(vp, grp)
         shape = (len(rpos), len(cpos)) if static else (u.span, len(rpos), len(cpos))
         arr = np.full(shape, np.nan, dtype=np.float32)
         src_r, src_c = plan.lat_idx[rpos], plan.lon_idx[cpos]
@@ -817,8 +893,17 @@ class Engine:
             for t, c0, c1, o0, o1 in self._time_chunks(u, vp):
                 ch = self.load_chunk((vp.var.name, n_idx, t, li, ty, tx), vp)
                 arr[o0:o1, rsub[:, None], csub[None, :]] = ch[c0:c1][:, rl[:, None], cl[None, :]]
+        part = None
+        if plan.regrid is not None:
+            part = plan.regrid.part(arr, src_r, src_c, regrid.averages(vp.var.name, vp.var.attrs))
+            if plan.spec.regrid.save == "regridded":
+                return rpos, cpos, [], part
+        if plan.inside is not None:  # cells read only for the new grid
+            rows, cols = plan.inside
+            arr = arr[..., rows[rpos], :][..., cols[cpos]]
+            rpos, cpos = ((np.cumsum(m) - 1)[pos[m[pos]]] for m, pos in ((rows, rpos), (cols, cpos)))
         outs = [arr if static else reduce_periods(arr, starts, s) for s in vp.stats]
-        return rpos, cpos, outs
+        return rpos, cpos, outs, part
 
     def _encode(self, out, keepbits):
         if self.spec.output.dtype == "float64":

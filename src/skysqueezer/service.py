@@ -20,7 +20,7 @@ from . import __version__, catalog, chunking, keys, projection, quota, runner, s
 from .gui import structure
 from .http import RequestCounter
 from .job import JobSpec, resolve_names
-from .planner import Plan, PlanError, combined_summary
+from .planner import Plan, PlanError, combined_summary, store_plans
 
 _DATASETS: dict[str, catalog.Dataset] = {}
 _STORE_CACHE: dict = {}
@@ -276,6 +276,7 @@ def _without_output(s: JobSpec) -> dict:
     computed from the plan use (``chunking``, ``structure``, estimates). The memory limit groups the tiles."""
     d = s.to_dict()
     d.pop("output", None)
+    d["regrid"].pop("min_valid")  # changes values, not the plan
     d["download"] = {"memory_gb": s.download.memory_gb}
     return d
 
@@ -401,6 +402,27 @@ def cds_plan(spec: dict, follow: bool = False) -> dict:
     return {**res, **_cds_layout(p, follow)}
 
 
+def _copy(plans, disk: dict) -> dict:
+    """What a plan shows about the regridded copy, when both grids are saved: its size and place. The copy's disk
+    is added to ``disk``, which is for the original alone."""
+    plans = plans if isinstance(plans, list) else [plans]
+    if plans[0].spec.regrid.save != "both":
+        return {"disk": disk}
+    copies = [store_plans(p)[1] for p in plans]
+    st = _merge_struct([structure.describe(p, chunking.compression_ratio(p)) for p in copies])
+    s, own = copies[0].spec, _disk(copies, st["disk"], 0)
+    return {"copy": {"name": s.output.name, "space": list(copies[0].shape_space), "step": s.regrid.step,
+                     "disk": own["final"], "paths": _paths(s)},
+            # finished one after the other: at the highest, one store's work beside the other's data
+            "disk": {**disk, "final": disk["final"] + own["final"],
+                     "peak": max(disk["peak"] + st["disk"], disk["final"] + own["peak"])}}
+
+
+def _paths(s: JobSpec) -> dict:
+    return {"zarr": str(s.zarr_path) if s.output.export_zarr else None,
+            "icechunk": str(s.icechunk_path) if s.output.keep_icechunk else None}
+
+
 def _disk(plans, final: float, download: float) -> dict:
     """Disk the outputs take in the output folder, at the end and at the highest (``chunking.disk_need``)."""
     plans = plans if isinstance(plans, list) else [plans]
@@ -442,7 +464,7 @@ def _cds_layout(p, follow: bool) -> dict:
     struct["notes"] = out.preview_notes
     return {"rec": list(rec), "layout": out.spec.output.chunk_layout, "rows": chunking.analyze(out),
             "shards": _shards(out), "struct": struct,
-            "disk": _disk(out, struct["disk"], p.summary().get("download_bytes_est") or 0)}
+            **_copy(out, _disk(out, struct["disk"], p.summary().get("download_bytes_est") or 0))}
 
 
 def _merge_struct(structs: list[dict]) -> dict:
@@ -501,9 +523,8 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
     return {"ok": True, "summary": combined_summary(plans), "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p0), "est": _merge_est(ests), "shards": _shards(p0),
             "struct": _merge_struct(structs),
-            "disk": _disk(plans, sum(e["zarr"] for e in ests), sum(e["download"] for e in ests)),
-            "paths": {"zarr": str(s.zarr_path) if o.export_zarr else None,
-                      "icechunk": str(s.icechunk_path) if o.keep_icechunk else None},
+            **_copy(plans, _disk(plans, sum(e["zarr"] for e in ests), sum(e["download"] for e in ests))),
+            "paths": _paths(s.stores()[0]),
             "n_requests": n_requests, "sample": smp0,
             "sample_n": min(sample.DEFAULT_REQUESTS, n_requests),
             "sample_requests": sample.DEFAULT_REQUESTS,
@@ -541,9 +562,8 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
     return {"ok": True, "summary": p.summary(), "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p), "est": est, "shards": shards,
             "struct": structure.describe(p, chunking.compression_ratio(p), est.get("ratios")),
-            "disk": _disk(p, est["zarr"], est["download"]),
-            "paths": {"zarr": str(p.spec.zarr_path) if o.export_zarr else None,
-                      "icechunk": str(p.spec.icechunk_path) if o.keep_icechunk else None},
+            **_copy(p, _disk(p, est["zarr"], est["download"])),
+            "paths": _paths(p.spec.stores()[0]),
             "n_requests": p.n_requests, "sample": smp,
             "sample_n": min(sample.DEFAULT_REQUESTS, p.n_requests),
             "sample_requests": sample.DEFAULT_REQUESTS,
@@ -572,8 +592,15 @@ def sample_run(spec: dict, key: str, n: int, emit=None) -> dict:
 
 # ------------------------------------------------------------------ jobs and stores
 
+def _store_paths(s: JobSpec) -> set[Path]:
+    """Every path a job may write a store to."""
+    return {p.resolve() for x in s.stores() for p in (x.icechunk_path, x.zarr_path)}
+
+
 def job_start(spec: dict) -> dict:
     s = JobSpec.from_dict(spec)
+    if s.regrid.save == "both" and s.output.target_mode == "extend":
+        raise ValueError("only one store can be extended at a time: save the original grid or the regridded one")
     src = sources.require_jobs(s.source)
     try:
         keys.get_key(s.download.key, src.id)
@@ -605,15 +632,17 @@ def job_start(spec: dict) -> dict:
         if s.output.target_mode == "extend":
             if not s.icechunk_path.exists():
                 raise ValueError(f"target Icechunk repository {s.icechunk_path} does not exist")
-        elif s.icechunk_path.exists() or s.zarr_path.exists():
-            raise ValueError(f"output {s.output.name} already exists in {s.output.directory}; choose another name")
-        mine = {s.icechunk_path.resolve(), s.zarr_path.resolve()}
+        else:
+            for x in s.stores():
+                if x.icechunk_path.exists() or x.zarr_path.exists():
+                    raise ValueError(f"output {x.output.name} already exists in {x.output.directory}; "
+                                     f"choose another name")
+        mine = _store_paths(s)
         for j in runner.list_jobs():
             if j.get("status") in runner.FINISHED or not j.get("spec"):
                 continue
             try:
-                o = JobSpec.from_dict(j["spec"])
-                theirs = {o.icechunk_path.resolve(), o.zarr_path.resolve()}
+                theirs = _store_paths(JobSpec.from_dict(j["spec"]))
             except Exception:  # noqa: BLE001
                 continue
             if mine & theirs:

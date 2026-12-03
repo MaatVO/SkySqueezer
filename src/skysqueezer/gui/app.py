@@ -19,15 +19,16 @@ from pathlib import Path
 from nicegui import app, background_tasks, ui
 
 from .. import __version__, chunking
-from ..projection import box_outline
+from ..projection import box_outline, rectangular
+from ..regrid import STEPS as REGRID_STEPS
 from .messages import dataset_error, display_version, launch_reason
 from ..backend import BackendError, Local
 from ..runner import ACTIVE
 from ..quota import next_reset
 from ..job import (COMPRESSORS, FREQS, STATS, AreaSpec, CdsSpec, DownloadSpec, JobSpec, OutputSpec, PartSpec, Point,
-                   TimeSpec)
+                   RegridSpec, TimeSpec)
 from ..util import human_bytes, human_duration
-from . import logo, structure, tour
+from . import logo, regrid_help, structure, tour
 from .auth import TokenMiddleware
 from .fold import Fold
 from .steps import REQUIRED as STEP_REQUIRED, STATUS as STEP_STATUS, TITLES as STEP_TITLES, step_states
@@ -423,6 +424,11 @@ class SearchSelect(ui.select, component="search_select.js"):
         self._props["search"] = texts
 
 
+class VarTable(ui.table, component="var_table.js"):
+    """The variables table with its own search box and list of chosen variables (chips), all keyboard-driven on the
+    client: see var_table.js. Ticks arrive as the table's usual ``selection`` event."""
+
+
 def search_text(item: dict) -> str:
     """What a dataset is found by beyond its title and id: its CDS keywords, without their 'Facet: ' names."""
     return " ".join(k.split(": ", 1)[-1] for k in item.get("keywords") or [])
@@ -705,6 +711,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         "lon_convention": "-180..180",
         "directory": be.info["default_dir"], "name": "era5_subset", "out_format": "icechunk",
         "target_mode": "create", "target_store": "", "extend_direction": "forward",
+        "regrid": "original", "regrid_step": 1.5, "regrid_valid": 30,
         "lossless": True, "keepbits": 13,
         "chunk_layout": None,  # None = follow the recommendation
         "chunk_time": None, "chunk_lat": None, "chunk_lon": None, "chunk_points": None,
@@ -728,6 +735,9 @@ def build_page(be, local: bool = False, embedded: bool = False):
            "sel": {"edh": ("era5", "era5-single-levels-atmosphere"), "cds": ("Reanalysis", "reanalysis-era5-single-levels")},
            "keysel": {}, "cds_desc": None, "cds_thumbs": {},
            "src_gen": 0, "items_tok": 0, "opts_seq": 0}  # tokens: drop answers that a newer request has overtaken
+
+    def can_regrid() -> bool:
+        return f["mode"] != "points" and rectangular(ctx.get("proj")) and not ctx.get("files_only")
 
     # ================================================================ header
     with ui.header().classes("edh-header items-center justify-between px-3 sm:px-6 py-2"):
@@ -940,13 +950,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
 
                         # ---------- variables
                         with step(2, mark="variables"):
-                            with ui.row().classes("w-full items-center justify-between"):
-                                var_search = ui.input(placeholder="Search variables…").props("dense outlined clearable").classes("w-80")
-                                with var_search.add_slot("prepend"):
-                                    ui.icon("search")
-                                sel_label = ui.label().classes("edh-muted text-caption")
-                            sel_chips = ui.row().classes("gap-2 items-center w-full edh-sel-box").style("position:sticky;top:64px;z-index:var(--z-sticky);padding:8px 12px")
-                            var_table = ui.table(rows=[], columns=list(VAR_COLUMNS), row_key="key", selection="multiple", pagination=8).props("flat dense").classes("edh-table w-full")
+                            # search box, chosen list and table in one client component, worked from the keyboard
+                            var_table = VarTable(rows=[], columns=list(VAR_COLUMNS), row_key="key", selection="multiple", pagination=8).props("flat dense").classes("edh-table w-full")
                             with var_table.add_slot("no-data"):
                                 var_empty = ui.label("Load a dataset to list its variables.").classes("edh-muted")
                             # the selection checkboxes need names a screen reader can say
@@ -955,7 +960,6 @@ def build_page(be, local: bool = False, embedded: bool = False):
                             var_table.add_slot("body-selection",
                                                '<q-checkbox v-model="props.selected" dense dark '
                                                ':aria-label="`Select ${props.row.name}`" />')
-                            var_search.bind_value(var_table, "filter")
                             var_table.add_slot("body-cell-info", """
                               <q-td :props="props" auto-width>
                                 <q-btn flat round dense size="sm" icon="info_outline" color="primary"
@@ -1127,6 +1131,31 @@ def build_page(be, local: bool = False, embedded: bool = False):
                         mode_toggle.on_value_change(lambda _: render_flow())
                         new_store_row.bind_visibility_from(f, "target_mode", lambda v: v == "create")
                         extend_store_box.bind_visibility_from(f, "target_mode", lambda v: v == "extend")
+                        with ui.row().classes("items-center gap-3") as regrid_row:
+                            with_tip(ui.select({"original": "Original grid", "regridded": "Regridded only",
+                                                "both": "Original + regridded"}, label="Grid to save").bind_value(
+                                         f, "regrid").classes("w-56"),
+                                     "Regridded: a coarser grid where each cell is the average of the area it covers, so "
+                                     "totals such as rainfall are kept (first-order conservative, as in WeatherBench "
+                                     "2). The download is the same size; the store is much smaller. Both: two "
+                                     "stores, from one download.")
+                            ui.select({x: f"{x:g}°" for x in REGRID_STEPS}, label="New grid").bind_value(
+                                f, "regrid_step").classes("w-32").bind_visibility_from(
+                                f, "regrid", lambda v: v != "original")
+                            with ui.row().classes("items-center gap-1 no-wrap") as valid_row:
+                                with_tip(ui.number("Min. valid data (%)", min=0, max=100, step=5).bind_value(
+                                             f, "regrid_valid").classes("w-44"),
+                                         "How much of a new cell's area must hold data. Below this the cell is NaN. 30: "
+                                         "NaN when more than 70% of it is missing. 0: any data is enough. Matters for "
+                                         "fields with gaps, such as sea temperature at the coast.")
+                            valid_row.bind_visibility_from(f, "regrid", lambda v: v != "original")
+                            ui.button("How regridding works", icon="menu_book", on_click=lambda: regrid_help.show(
+                                dialog_host, float(f["regrid_step"]), 30 if f["regrid_valid"] is None
+                                else float(f["regrid_valid"]))).props("flat no-caps")
+                        regrid_row.bind_visibility_from(f, "mode", lambda _: can_regrid())
+                        ui.label("Regridding needs a rectangular latitude/longitude grid and a box or the whole globe."
+                                 ).classes("edh-muted text-caption").bind_visibility_from(
+                            f, "mode", lambda _: not can_regrid() and not ctx.get("files_only"))
                         out_paths = ui.label().classes("edh-mono text-caption edh-muted")
 
                         # -- dataset structure: drawing + tree, updated live
@@ -1749,17 +1778,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if len(on) > 1:  # several datasets: each keeps its own ticks (one still loading keeps what it had)
             f["variables"] = [r["name"] for r in sel if r.get("ds_id") == f["dataset"]]
             f["xvars"] = {**f["xvars"], **{x: [r["name"] for r in sel if r.get("ds_id") == x] for x in on[1:]}}
-            groups = [(x, sel_of(x)) for x in on]
-            text = "  ·  ".join(f"{title_of(x)}: {', '.join(v)}" for x, v in groups if v)
-            n = sum(len(v) for _, v in groups)
         else:
             f["variables"] = [r["name"] for r in sel]
-            text, n = ", ".join(f["variables"]), len(f["variables"])
-        sel_label.text = f"{n} selected" if n else "none selected"
-        sel_chips.clear()
-        with sel_chips:
-            ui.label("Selected").classes("text-weight-medium")
-            ui.label(text or "none, tick variables below").classes("edh-mono" if text else "edh-muted")
         render_stats()
         if f["source"] == "cds":
             later(refresh_cds_options)
@@ -2327,6 +2347,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
             cds=CdsSpec(grid=grid, options={k: v for k, v in f["cds_options"].items() if v not in (None, [], "")},
                         max_inflight=int(f["max_inflight"] or 4), pack=f["pack"],
                         max_request_gb=float(f["max_request_gb"] or 10)),
+            regrid=RegridSpec(save=f["regrid"] if can_regrid() else "original", step=float(f["regrid_step"]),
+                              min_valid=(30 if f["regrid_valid"] is None else float(f["regrid_valid"])) / 100),
             time=TimeSpec(start=f["start"], end=f["end"], start_hour=start_hour,
                           end_hour=end_hour, freq=f["freq"], hours=int(f["hours"] or 1),
                           tz_offset=int(f["tz_offset"] or 0),
@@ -2533,11 +2555,20 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 direction = f.get("extend_direction", "forward")
                 out_paths.text = f"→ Extending ({direction}) in {tgt}"
             else:
-                out_paths.text = "→ " + "   ·   ".join(p for p in (res["paths"]["zarr"], res["paths"]["icechunk"]) if p)
+                out_paths.text = "→ " + "   ·   ".join(
+                    p for d in (res["paths"], (res.get("copy") or {}).get("paths", {})) for p in d.values() if p)
             allow_launch()
             background_tasks.create(plan_ahead(seq, res), name="plan ahead")
         except Exception as e:  # noqa: BLE001
             plan_failed(e)
+
+    def regrid_kv(res):
+        """What is saved on the new grid, in the summary."""
+        c = res.get("copy")
+        if c:
+            kv("Regridded copy", f"{c['step']:g}° · {' × '.join(map(str, c['space']))} · ≈ {human_bytes(c['disk'])}")
+        elif can_regrid() and f["regrid"] == "regridded":
+            kv("Saved grid", f"regridded to {f['regrid_step']:g}°")
 
     def render_cds_summary(res, spec_):
         s = res["summary"]
@@ -2580,6 +2611,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
             kv("Area", "N {} · W {} · S {} · E {}".format(*s["area"]) if s["area"] else
                "whole domain (cut after download)" if f["mode"] != "global" else "global")
             kv("Grid", s["grid"].split("/")[0] + "°" if s["grid"] else "native")
+            regrid_kv(res)
             if s["levels"]:
                 kv("Levels", ", ".join(s["levels"]))
             if res.get("layout") and not ctx.get("files_only"):
@@ -2627,8 +2659,9 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if ctx.get("files_only"):
             out_paths.text = f"→ {o.directory}/{o.name}.files"
         else:
-            out_paths.text = "→ " + "   ·   ".join(str(p) for p, keep in ((spec_.zarr_path, o.export_zarr),
-                                                                          (spec_.icechunk_path, o.keep_icechunk)) if keep)
+            out_paths.text = "→ " + "   ·   ".join(
+                str(p) for x in spec_.stores()
+                for p, keep in ((x.zarr_path, o.export_zarr), (x.icechunk_path, o.keep_icechunk)) if keep)
         allow_launch(not blocked, blocked)
 
     def render_cds_structure(res):
@@ -2709,6 +2742,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 kv("Period", f"{s['first'][:16]} → {s['last'][:16]}")
             kv("Grid", " × ".join(map(str, s["space"])) + (" points" if f["mode"] == "points" else ""),
                help=HELP_GRID)
+            regrid_kv(plan)
             if s["levels"]:
                 kv("Levels", levels_brief(s["levels"]))
             parts = plan.get("parts") or []
@@ -3600,6 +3634,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                  shard_auto=o.shard_auto, shard_time=o.shard_time or 1, shard_space=o.shard_space or 4,
                  prune_history=o.prune_history,
                  extra_attrs="\n".join(f"{k} = {v}" for k, v in o.extra_attrs.items()),
+                 regrid=spec_.regrid.save, regrid_step=spec_.regrid.step,
+                 regrid_valid=round(100 * spec_.regrid.min_valid, 4),
                  key=known_key(dl.key, src), connections=dl.connections, spool_dir=dl.spool_dir or "",
                  max_spool_gb=dl.max_spool_gb, min_free_gb=dl.min_free_gb, quota_safety=dl.quota_safety,
                  wait_for_quota=dl.wait_for_quota, memory_gb=dl.memory_gb)
@@ -3844,7 +3880,7 @@ _WATCHED = ("extra", "start", "end", "start_hour", "end_hour", "freq", "hours", 
             "chunk_time", "chunk_lat", "chunk_lon", "chunk_points", "dtype", "compressor", "clevel", "shuffle",
             "sharding", "shard_auto", "shard_time", "shard_space", "prune_history", "extra_attrs", "connections",
             "quota_safety", "wait_for_quota", "memory_gb", "key", "grid", "grid_custom", "max_inflight", "pack",
-            "max_request_gb")
+            "max_request_gb", "regrid", "regrid_step", "regrid_valid")
 
 
 def _watch_form(f, ctx, schedule_plan, render_stats, draw_rect):

@@ -5,20 +5,110 @@ time periods into *units* aligned with the source time chunks (one Icechunk comm
 space into processing *groups* that fit the memory budget.
 """
 
+import copy
 from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
+from . import regrid
 from .catalog import Dataset, Variable
-from .job import STATS, JobSpec
+from .job import STATS, AreaSpec, JobSpec
 
 DEFAULT_COMPRESSION = 0.165  # compressed / raw size of ERA5 chunks on EDH (measured)
 
 
 class PlanError(ValueError):
     pass
+
+
+def select_area(lat, lon, a: AreaSpec, warnings: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The rows and columns of a latitude/longitude grid inside a global or box area, in output order, and every
+    column's longitude in the area's convention."""
+    lon180 = (lon + 180.0) % 360.0 - 180.0
+    conv360 = a.lon_convention == "0..360"
+    out_lon_all = lon % 360.0 if conv360 else lon180
+    eps = 1e-6
+    if a.mode == "global":
+        lat_idx = np.arange(len(lat))
+        lon_idx = np.argsort(out_lon_all, kind="stable")
+    elif a.mode == "bbox":
+        if a.south > a.north:
+            raise PlanError("south must be <= north")
+        lat_idx = np.where((lat >= a.south - eps) & (lat <= a.north + eps))[0]
+        w = (a.west + 180.0) % 360.0 - 180.0 if a.west != 180 else 180.0
+        e = (a.east + 180.0) % 360.0 - 180.0 if a.east != 180 else 180.0
+        if a.east - a.west >= 360:
+            mask = np.ones(len(lon180), bool)
+        elif w <= e:
+            mask = (lon180 >= w - eps) & (lon180 <= e + eps)
+        else:  # crosses the antimeridian
+            mask = (lon180 >= w - eps) | (lon180 <= e + eps)
+        lon_idx = np.where(mask)[0]
+        if w <= e or conv360:
+            key = out_lon_all[lon_idx]
+        else:
+            key = (lon180[lon_idx] - w) % 360.0
+        lon_idx = lon_idx[np.argsort(key, kind="stable")]
+        if len(lon_idx) > 1 and np.any(np.diff(out_lon_all[lon_idx]) <= 0):
+            warnings.append("the box crosses the longitude seam of the chosen convention: longitudes "
+                            "are not monotonic (switch the longitude convention to avoid this)")
+    else:
+        raise PlanError(f"unknown area mode {a.mode}")
+    return lat_idx, lon_idx, out_lon_all
+
+
+def make_regridder(spec: JobSpec, lat, lon) -> "regrid.Regridder | None":
+    """The regridding a job asks for, from a source grid with these 1-D coordinates (None: none asked for). Its new
+    cells are the ones centred in the job's area."""
+    r, a = spec.regrid, spec.area
+    if r.save == "original":
+        return None
+    if r.save not in ("regridded", "both"):
+        raise PlanError(f"unknown choice of grids to save: {r.save!r}")
+    if r.save == "both" and spec.output.target_mode == "extend":
+        raise PlanError("only one store can be extended at a time: save the original grid or the regridded one")
+    if a.mode == "points":
+        raise PlanError("points cannot be regridded: choose a box or the whole globe, or save the original grid")
+    if r.step not in regrid.STEPS:
+        raise PlanError(f"regridding to {r.step:g}° is not available; choose one of "
+                        + ", ".join(f"{x:g}°" for x in regrid.STEPS))
+    if not 0 <= r.min_valid <= 1:
+        raise PlanError("the minimum valid data must be between 0 and 100%")
+    if len(lat) < 2 or len(lon) < 2:
+        raise PlanError("the source has too few rows or columns to be regridded")
+    have = max(regrid.spacing(lat), regrid.spacing(lon))
+    if r.step <= have * 1.001:
+        raise PlanError(f"regridding only makes a grid coarser: the source is already at {have:g}°, "
+                        f"choose more than that")
+    new_lat, new_lon = regrid.target_axes(r.step)
+    i, j, out_lon = select_area(new_lat, new_lon, a, [])
+    rg = regrid.Regridder(lat, lon, new_lat[i], out_lon[j], r.step, r.min_valid)
+    if not all(rg.shape):
+        raise PlanError(f"the selected box holds no complete {r.step:g}° cell: make it larger")
+    return rg
+
+
+def store_plans(plan) -> list:
+    """The plan as seen by each store the job writes (``JobSpec.stores``): same variables and time axis, the store's
+    own grid and paths. Also for the outputs of Climate Data Store jobs."""
+    specs = plan.spec.stores()
+    if len(specs) == 1:
+        return [plan]
+    out = []
+    for s in specs:
+        p = copy.copy(plan)
+        p.spec = s
+        out.append(p)
+    use_new_grid(out[1])
+    return out
+
+
+def use_new_grid(plan) -> None:
+    """Make a plan describe the regridded store."""
+    rg = plan.regrid
+    plan.out_lat, plan.out_lon, plan.shape_space, plan.regridded = rg.lat, rg.lon, rg.shape, True
 
 
 @dataclass
@@ -62,6 +152,8 @@ class Plan:
     # None/0 for a plain job: the store's axis is the plan's own.
     axis_labels: pd.DatetimeIndex | None = None
     axis_offset: int = 0
+    regridded = False  # whether the output grid is the regridder's (``regrid``), not the source's
+    inside = None  # (rows, columns) read that belong to the original grid's store; None: all of them
 
     def __init__(self, spec: JobSpec, ds: Dataset):
         self.spec = spec
@@ -122,10 +214,7 @@ class Plan:
     def _select_space(self):
         a, ds = self.spec.area, self.ds
         lat = ds.lat
-        lon180 = (ds.lon + 180.0) % 360.0 - 180.0
-        conv360 = a.lon_convention == "0..360"
-        out_lon_all = ds.lon % 360.0 if conv360 else lon180
-        eps = 1e-6
+        self.regrid = make_regridder(self.spec, lat, ds.lon)
         if a.mode == "points":
             if not a.points:
                 raise PlanError("add at least one point")
@@ -140,42 +229,28 @@ class Plan:
             self.point_i, self.point_j = np.array(pi), np.array(pj)
             self.lat_idx = self.lon_idx = None
             self.out_lat = lat[self.point_i]
-            self.out_lon = out_lon_all[self.point_j]
+            lon = ds.lon[self.point_j]
+            self.out_lon = lon % 360.0 if a.lon_convention == "0..360" else (lon + 180.0) % 360.0 - 180.0
             self.shape_space = (len(a.points),)
             return
         self.points = None
-        if a.mode == "global":
-            lat_idx = np.arange(len(lat))
-            order = np.argsort(out_lon_all, kind="stable")
-            lon_idx = order
-        elif a.mode == "bbox":
-            if a.south > a.north:
-                raise PlanError("south must be <= north")
-            lat_idx = np.where((lat >= a.south - eps) & (lat <= a.north + eps))[0]
-            w = (a.west + 180.0) % 360.0 - 180.0 if a.west != 180 else 180.0
-            e = (a.east + 180.0) % 360.0 - 180.0 if a.east != 180 else 180.0
-            if a.east - a.west >= 360:
-                mask = np.ones(len(lon180), bool)
-            elif w <= e:
-                mask = (lon180 >= w - eps) & (lon180 <= e + eps)
-            else:  # crosses the antimeridian
-                mask = (lon180 >= w - eps) | (lon180 <= e + eps)
-            lon_idx = np.where(mask)[0]
-            if w <= e or conv360:
-                key = out_lon_all[lon_idx]
-            else:
-                key = (lon180[lon_idx] - w) % 360.0
-            lon_idx = lon_idx[np.argsort(key, kind="stable")]
-            if len(lon_idx) > 1 and np.any(np.diff(out_lon_all[lon_idx]) <= 0):
-                self.warnings.append("the box crosses the longitude seam of the chosen convention: longitudes "
-                                     "are not monotonic (switch the longitude convention to avoid this)")
-        else:
-            raise PlanError(f"unknown area mode {a.mode}")
-        if len(lat_idx) == 0 or len(lon_idx) == 0:
+        lat_idx, lon_idx, out_lon_all = select_area(lat, ds.lon, a, self.warnings)
+        if self.spec.regrid.save != "regridded" and (len(lat_idx) == 0 or len(lon_idx) == 0):
             raise PlanError("the selected box contains no grid points")
         self.lat_idx, self.lon_idx = lat_idx, lon_idx
         self.out_lat, self.out_lon = lat[lat_idx], out_lon_all[lon_idx]
         self.shape_space = (len(lat_idx), len(lon_idx))
+        if self.regrid is None:
+            return
+        # the cells read: a new cell at the edge of a box also needs source cells outside it
+        if self.spec.regrid.save == "regridded":
+            self.lat_idx, self.lon_idx = self.regrid.rows, self.regrid.cols
+            use_new_grid(self)
+            return
+        self.lat_idx = np.union1d(lat_idx, self.regrid.rows)
+        self.lon_idx = np.r_[lon_idx, np.setdiff1d(self.regrid.cols, lon_idx)]
+        if len(self.lat_idx) > len(lat_idx) or len(self.lon_idx) > len(lon_idx):
+            self.inside = np.isin(self.lat_idx, lat_idx), np.isin(self.lon_idx, lon_idx)
 
     # ------------------------------------------------------------ time
     def _select_time(self):

@@ -36,14 +36,14 @@ import numpy as np
 import pandas as pd
 import zarr
 
-from ... import keys, store
+from ... import keys, regrid, store
 from ...aggregate import reduce_periods
-from ...engine import Engine, dir_bytes, now_iso
+from ...engine import TAGS, Engine, dir_bytes, now_iso
 from ...http import Fatal
 from ...job import JobSpec
 from ...util import human_bytes, read_json, write_json_atomic
 from .. import CDS
-from ...planner import PlanError
+from ...planner import PlanError, store_plans
 from . import catalog, grib, netcdf
 from .client import (AuthError, BadRequest, CDSClient, CDSError, JobFailed, ResultsExpired,
                      Throttled, canonical, is_throttle)
@@ -182,10 +182,7 @@ class CdsEngine(Engine):
         signal.signal(signal.SIGTERM, lambda *_: self.request_stop(self.control().get("action", "pause")))
         signal.signal(signal.SIGINT, lambda *_: self.request_stop("pause"))
         try:
-            if self.state.get("exported") and spec.zarr_path.exists():
-                if not spec.output.keep_icechunk:
-                    self._remove_icechunk()
-                self._done()
+            if self._done_before():
                 return "completed"
             if spec.output.target_mode == "extend":
                 raise Fatal("extending an existing store is not available for Climate Data Store jobs yet")
@@ -253,12 +250,28 @@ class CdsEngine(Engine):
         """The output of an earlier run (resume), with its repository; None on a first run."""
         spec = self.spec
         self.output = CdsOutput.load(self.cds_plan, self.dir)
-        self.repo = store.open_repo(spec.icechunk_path) if self.output is not None else None
-        if self.output is not None and self.repo is None:
-            raise Fatal(f"{spec.icechunk_path} is missing: the job cannot continue (delete it and start again)")
-        if self.output is None and spec.icechunk_path.exists() and any(spec.icechunk_path.iterdir()):
-            raise Fatal(f"{spec.icechunk_path} exists and is not this job's repository; choose another output name")
+        self.repo = None
+        if self.output is not None:
+            repos = []
+            for tag, x in zip(TAGS, spec.stores()):
+                repos.append(None if self._exported(tag, x) else store.open_repo(x.icechunk_path))
+                if repos[-1] is None and not self._exported(tag, x):
+                    raise Fatal(f"{x.icechunk_path} is missing: the job cannot continue (delete it and start again)")
+            self.repo, self.copy_repo = (*repos, None)[:2]
+        else:
+            for x in spec.stores():
+                if x.icechunk_path.exists() and any(x.icechunk_path.iterdir()):
+                    raise Fatal(f"{x.icechunk_path} exists and is not this job's repository; choose another output "
+                                f"name")
         self.plan = self.output
+
+    def _create_stores(self, out: CdsOutput):
+        repos = []
+        for p in store_plans(out):
+            self.log.info(f"creating Icechunk repository {p.spec.icechunk_path}")
+            repos.append(store.create_repo(p.spec.icechunk_path, p, self.job_id))
+        self.repo, self.copy_repo = (*repos, None)[:2]
+        self.output = self.plan = out
 
     # ---------------------------------------------------------------- plan and checks
     def _make_plan(self) -> CdsPlan:
@@ -751,9 +764,7 @@ class CdsEngine(Engine):
                 self.log.warning(w)
         self.log.info("output variables: " + ", ".join(f"{v['name']} ({v.get('form_name') or v['long_name']})"
                                                        for v in variables))
-        self.log.info(f"creating Icechunk repository {self.spec.icechunk_path}")
-        self.repo = store.create_repo(self.spec.icechunk_path, out, self.job_id)
-        self.output = self.plan = out
+        self._create_stores(out)
 
     def _process_unit(self, u):
         """Decode, cut, aggregate and commit one unit of a GRIB job."""
@@ -850,8 +861,9 @@ class CdsEngine(Engine):
         starts = np.asarray(out.p_start[u.k0:u.k1] - u.s)
         ends = np.asarray(out.p_end[u.k0:u.k1] - u.s)
         keepbits = self.spec.output.keepbits
-        session = self.repo.writable_session("main")
-        g = zarr.open_group(session.store, mode="r+")
+        sessions = [r.writable_session("main") for r in self._repos()]
+        # each store and whether it holds the new grid
+        stores = [(zarr.open_group(s.store, mode="r+"), p.regridded) for s, p in zip(sessions, store_plans(out))]
         space = (slice(None),) * len(out.shape_space)
         items = list(sources)
         steps = u.e - u.s
@@ -864,6 +876,7 @@ class CdsEngine(Engine):
         for k, (vp, li, (nj, ni), fill) in enumerate(items):
             cap = max(1, int(self.spec.download.memory_gb * 1e9 / SLAB_SHARE // (nj * ni * 4)))
             lpos = () if li is None else (li,)
+            average = regrid.averages(vp.var.name, vp.var.attrs)
             info.update(item=k + 1, var=", ".join(vp.out_names), steps_done=0,
                         level=None if li is None else out.level_values[li])
 
@@ -872,31 +885,36 @@ class CdsEngine(Engine):
                 self.activity(unit=dict(info))
                 a = np.full((s1 - s0, nj, ni), np.nan, dtype=np.float32)
                 fill(a, s0, s1)
-                return out.cut(a)
+                return [out.regrid.apply(a, average) if new else out.cut(a) for _, new in stores]
 
             for p0, p1 in period_groups(starts, ends, cap):
                 s0, s1 = int(starts[p0]), int(ends[p1 - 1])
                 tsl = (slice(u.k0 + p0, u.k0 + p1),)
                 if s1 - s0 <= cap:
-                    cut = slab(s0, s1)
+                    cuts = slab(s0, s1)
                     info["phase"] = "writing"
-                    for stat, name in zip(vp.stats, vp.out_names):
-                        g[name][(*tsl, *lpos, *space)] = self._encode(
-                            reduce_periods(cut, starts[p0:p1] - s0, stat), keepbits)
-                    del cut
+                    for (g, _), cut in zip(stores, cuts):
+                        for stat, name in zip(vp.stats, vp.out_names):
+                            g[name][(*tsl, *lpos, *space)] = self._encode(
+                                reduce_periods(cut, starts[p0:p1] - s0, stat), keepbits)
+                    del cut, cuts
                 else:  # one period longer than a slab
-                    acc = Running(vp.stats)
+                    accs = [Running(vp.stats) for _ in stores]
                     for c0 in range(s0, s1, cap):
-                        acc.add(slab(c0, min(s1, c0 + cap)))
+                        for acc, cut in zip(accs, slab(c0, min(s1, c0 + cap))):
+                            acc.add(cut)
                         info["steps_done"] = min(s1, c0 + cap)
                     info["phase"] = "writing"
-                    for stat, name in zip(vp.stats, vp.out_names):
-                        g[name][(*tsl, *lpos, *space)] = self._encode(acc.result(stat)[None], keepbits)
+                    for (g, _), acc in zip(stores, accs):
+                        for stat, name in zip(vp.stats, vp.out_names):
+                            g[name][(*tsl, *lpos, *space)] = self._encode(acc.result(stat)[None], keepbits)
                 info["steps_done"] = s1
                 self.activity(unit=dict(info))
         info["phase"] = "committing"
         self.activity(force=True, unit=dict(info))
-        session.commit(f"unit {u.index}: {out.labels[u.k0]} .. {out.labels[u.k1 - 1]}", metadata={"unit": u.index})
+        for session in sessions:  # a crash in between repeats the unit, which writes the same values again
+            session.commit(f"unit {u.index}: {out.labels[u.k0]} .. {out.labels[u.k1 - 1]}",
+                           metadata={"unit": u.index})
 
     # ---------------------------------------------------------------- NetCDF jobs
     def _in_period(self, times: pd.DatetimeIndex) -> np.ndarray:
@@ -944,9 +962,7 @@ class CdsEngine(Engine):
                     self.log.warning(w)
             self.log.info("output variables: " + ", ".join(f"{v['name']} ({v.get('form_name') or v['long_name']})"
                                                            for v in variables))
-            self.log.info(f"creating Icechunk repository {spec.icechunk_path}")
-            self.repo = store.create_repo(spec.icechunk_path, out, self.job_id)
-            self.output = self.plan = out
+            self._create_stores(out)
         else:  # resumed: the same files, read again (only their metadata)
             try:
                 sc = self._scan_nc()

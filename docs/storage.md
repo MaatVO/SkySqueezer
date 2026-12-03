@@ -100,6 +100,19 @@ Root attributes record where the data came from and how it was made: `title`, `s
 job spec), `edh_plan` (the plan summary), `edh_job_id`, `edh_status`, `skysqueezer_version`, plus the
 requests and bytes the job used. Your `extra_attrs` are added too (names starting with `edh_` are reserved).
 
+## Regridding
+
+*Grid to save* in the Output step (`regrid` in the job file: `save` is `original`, `regridded` or `both`, `step` the new spacing in degrees, `min_valid` the share explained below) writes a coarser grid, alone or as a second store named `<name>_1p5deg`. One download serves both.
+
+- **Method.** First-order conservative (Jones 1999), ported from WeatherBench 2: a new cell is the mean of the source cells it covers, weighted by the area they share. The grid has cells centred on both poles: 1.5° is 121 × 240, as in WeatherBench 2 and the CDS.
+- **Order.** Values are regridded first, then reduced in time: a daily maximum is the highest area mean of the day.
+- **Missing values** are left out of the mean, and a new cell is missing when too little of its area has data: less than *Min. valid data*, 30% by default. A coastal cell of sea temperature is the mean of its sea part, if that is at least 30% of the cell.
+- **Codes and directions** (soil and vegetation type, precipitation type, wave direction) take the source cell nearest to the new cell's centre.
+- **Boxes.** The new cells are those centred in the box. The source cells they need outside it are downloaded too.
+- **Limits.** Rectangular latitude/longitude grids only (not CERRA), no points, and only to a coarser grid. An extension writes one store at a time.
+
+The *Grid* setting of the Climate Data Store, in the Area step, is something else: the CDS interpolates between points before delivery, which is a smaller download but does not keep totals.
+
 ## Extending a store
 
 Earth Data Hub jobs can append to an existing store (`target_mode = "extend"`), **forward** (after its last time)

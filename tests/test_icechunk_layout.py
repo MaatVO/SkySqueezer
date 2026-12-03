@@ -260,10 +260,10 @@ def test_export_checks_free_space(home, fake_edh, monkeypatch):
     calls = []
     orig = engine.Engine._room_to_export
 
-    def tight(self, keep_layout):
+    def tight(self, st, keep_layout):
         calls.append(keep_layout)
         monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10**12, 0, int(0.1e9)))
-        return orig(self, keep_layout)
+        return orig(self, st, keep_layout)
 
     monkeypatch.setattr(engine.Engine, "_room_to_export", tight)
     s = job_spec(fake_edh, home, "zx", export_zarr=True, keep_icechunk=False)

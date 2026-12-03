@@ -104,7 +104,7 @@ a {{ color: var(--edh-accent-text); }}
 /* NiceGUI loads Quasar's !important rules in a layer, and those beat unlayered !important. An earlier layer beats them. */
 @layer overrides {{
   .q-btn:focus-visible, .q-tab:focus-visible, .q-checkbox:focus-visible, .q-toggle:focus-visible,
-  .edh-opt:focus-visible, .q-item:focus-visible, .q-expansion-item .q-focusable:focus-visible, a:focus-visible, .edh-ctab:focus-visible, .edh-quota-link:focus-visible {{
+  .edh-opt:focus-visible, .edh-sel-chip:focus-visible, .q-item:focus-visible, .q-expansion-item .q-focusable:focus-visible, a:focus-visible, .edh-ctab:focus-visible, .edh-quota-link:focus-visible {{
     outline: 2px solid var(--edh-accent-text) !important; outline-offset: 2px; }}
   .q-field--focused .q-field__control:after, .q-field--highlighted .q-field__control:after {{ border-color: var(--edh-accent-text) !important; border-width: 2px !important; }}
   .q-btn.bg-primary, .edh-primary-btn, .edh-primary-btn.bg-primary {{ color: var(--edh-bg) !important; }}
@@ -153,6 +153,13 @@ a {{ color: var(--edh-accent-text); }}
 .edh-table thead th {{ color: var(--edh-muted); font-weight: 500; font-size: var(--edh-fs-xs); }}
 .edh-table tbody tr.selected {{ background: var(--edh-selected) !important; }}
 .edh-table tbody tr.selected td {{ color: var(--edh-text); }}
+/* step 2: the row the search box's arrow keys point at, and the chips of the chosen variables */
+.edh-table tbody tr.edh-row-active td {{ box-shadow: inset 0 2px 0 var(--edh-accent-text), inset 0 -2px 0 var(--edh-accent-text); }}
+.edh-table tbody tr.edh-row-active td:first-child {{ box-shadow: inset 4px 0 0 var(--edh-accent-text), inset 0 2px 0 var(--edh-accent-text), inset 0 -2px 0 var(--edh-accent-text); }}
+.edh-table tbody tr.edh-row-active td:last-child {{ box-shadow: inset -2px 0 0 var(--edh-accent-text), inset 0 2px 0 var(--edh-accent-text), inset 0 -2px 0 var(--edh-accent-text); }}
+.edh-sel-chip.q-chip {{ background: var(--edh-surface); color: var(--edh-text); }}
+.edh-sel-chip .q-chip__icon--right {{ color: var(--edh-muted); }}
+kbd {{ font-family: inherit; font-size: 0.95em; padding: 0 4px; margin: 0 1px; border-radius: 3px; background: var(--edh-surface-2); }}
 .edh-expansion {{ border-radius: var(--edh-r); overflow: hidden; background: var(--edh-surface-2); }}
 .edh-map {{ border-radius: var(--edh-r); overflow: hidden; }}
 .leaflet-container {{ background: var(--edh-bg) !important; }}

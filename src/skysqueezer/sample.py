@@ -665,7 +665,8 @@ def estimate(plan, result: dict | None, connections: int, heuristic_ratio: float
     dl = sum(v[0] for v in dl_fit.values())
     dl_measured = bool(dl_fit) and all(v[2] for v in dl_fit.values())
     dl_var = sum((v[1] or 0.0) ** 2 for v in dl_fit.values() if v[2])
-    fit = output_fit(plan, result) if result else {}
+    # a regridded store holds averages of the sampled values: what those compress to says nothing about it
+    fit = output_fit(plan, result) if result and not getattr(plan, "regridded", False) else {}
     item = 8 if plan.spec.output.dtype == "float64" else 4
     raw = zarr = 0.0
     zarr_var = 0.0

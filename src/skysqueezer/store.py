@@ -18,7 +18,7 @@ import pandas as pd
 import zarr
 from zarr.codecs import BloscCodec
 
-from . import __version__
+from . import __version__, regrid
 from .http import Fatal
 from .planner import Plan
 
@@ -165,6 +165,10 @@ def root_attrs(plan: Plan, job_id: str, status: str = "incomplete", extra: dict 
         "edh_plan": {k: v for k, v in plan.summary().items() if k != "eta_s"},
         "history": f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} created by skysqueezer {__version__}",
     }
+    if getattr(plan, "regridded", False):
+        a["regridding"] = (f"first-order conservative (Jones 1999, doi:10.1175/1520-0493(1999)127<2204:FASOCR>2.0.CO;2) "
+                           f"to {plan.regrid.step:g} degrees, before any time statistic; codes and directions: "
+                           f"nearest source cell; missing where less than {100 * plan.regrid.min_valid:g}% of a cell's area has data")
     for k, v in (spec.output.extra_attrs or {}).items():
         if not k.startswith("edh_"):
             a[k] = v
@@ -277,6 +281,9 @@ def _write_vars(g: zarr.Group, plan: Plan) -> None:
                 attrs["cell_methods"] = f"valid_time: {method} (interval: {interval})"
                 if stat != "first":
                     attrs["long_name"] = f"{base.get('long_name', vp.var.name)}, {stat} over {interval}"
+            if getattr(plan, "regridded", False):
+                how = "mean" if regrid.averages(vp.var.name, src) else "point"
+                attrs["cell_methods"] = f"area: {how} {attrs.get('cell_methods', '')}".strip()
             if coords:
                 attrs["coordinates"] = coords
             g.create_array(name, shape=plan.out_shape(vp), chunks=plan.out_chunks(vp),
@@ -519,7 +526,7 @@ def set_attrs(repo: ic.Repository, attrs: dict, message: str) -> None:
     s = repo.writable_session("main")
     g = zarr.open_group(s.store, mode="r+")
     g.attrs.update(attrs)
-    s.commit(message)
+    s.commit(message, allow_empty=True)  # a finish repeated after a crash may have nothing new to say
 
 
 def update_extended_attrs(repo: ic.Repository, plan: Plan, job_id: str, extra: dict | None = None) -> None:

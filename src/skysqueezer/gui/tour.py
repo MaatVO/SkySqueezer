@@ -110,7 +110,10 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
                  "next to single levels. Only datasets on the same grid (projection, domain and resolution) can "
                  "share a store: the others are flagged and the job cannot be launched with them."},
         {"el": ".edh-tour-variables", "click": NEW, "open": ".edh-tour-variables", "title": "2 · Variables and levels",
-         "body": "Tick the variables you need. With several datasets, one table lists them all, with a "
+         "body": "Tick the variables you need, also from the keyboard: type in the search, <b>↑ ↓</b> to pick a "
+                 "row, <b>Enter</b> to tick or untick it. Chosen variables show as chips above the table: click one, "
+                 "or reach it with <b>Backspace</b> from an empty search and press <b>Delete</b>, to untick it. "
+                 "With several datasets, one table lists them all, with a "
                  "<b>Dataset</b> column; a name found in two datasets gets the dataset as suffix "
                  "(<code>z_pressure_levels</code>). On pressure-level datasets, choose the levels too: each one adds "
                  "requests."},

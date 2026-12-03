@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from ...job import STATS
-from ...planner import PlanError, Unit
+from ...planner import PlanError, Unit, make_regridder, use_new_grid
 from ...paths import cache_dir
 from ...util import read_json, write_json_atomic
 from .grib import Grid, Message, match_variables
@@ -132,6 +132,7 @@ class CdsOutput:
     """Built with ``CdsOutput.create`` (from the first files) or ``CdsOutput.load`` (resume)."""
 
     provider = "Copernicus Climate Data Store (https://cds.climate.copernicus.eu)"
+    regridded = False  # as ``planner.Plan``
 
     def __init__(self, plan: CdsPlan, grid: Grid, variables: list[dict], instants=None, bounds=None,
                  levels: list | None = None, level_attrs: dict | None = None):
@@ -167,6 +168,13 @@ class CdsOutput:
 
         self.curvilinear = g.kind == "curvilinear"
         self.points = None
+        self.regrid = None
+        if self.spec.regrid.save != "original" and g.kind != "regular":
+            # only seen once the files are here: what took hours in the queue is kept, on its own grid
+            self.warnings.append("the files are on a projected grid, which cannot be regridded: saved on the "
+                                 "original grid")
+            self.spec.regrid.save = "original"
+        new_grid = self.spec.regrid.save != "original"
         self.rows = self.cols = None  # source rows/columns kept (slices or index arrays)
         if a.mode == "points":
             self.points = a.points
@@ -194,7 +202,7 @@ class CdsOutput:
             rows = np.arange(len(g.lat))
             out_lon = conv(g.lon)
             cols = np.arange(len(g.lon))
-            cut_here = a.mode == "bbox" and self.cds.area is None  # the CDS sent more than the box: cut here
+            cut_here = a.mode == "bbox" and (self.cds.area is None or new_grid)  # more than the box came: cut here
             if cut_here:
                 rows = np.where((g.lat >= a.south - 1e-6) & (g.lat <= a.north + 1e-6))[0]
                 width = a.east - a.west if a.east >= a.west else a.east - a.west + 360.0
@@ -213,6 +221,10 @@ class CdsOutput:
             if not len(rows) or not len(cols):
                 raise PlanError("the selected box contains no grid points")
             self.shape_space = (len(rows), len(cols))
+            if new_grid:
+                self.regrid = make_regridder(self.spec, g.lat, g.lon)
+                if self.spec.regrid.save == "regridded":
+                    use_new_grid(self)
             return
         # curvilinear: keep the smallest rectangle of the grid that covers the box
         ny, nx = g.lat.shape

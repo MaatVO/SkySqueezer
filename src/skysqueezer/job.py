@@ -114,6 +114,15 @@ class OutputSpec:
 
 
 @dataclass
+class RegridSpec:
+    """A coarser copy of the data, averaged over the area of each new cell (see ``regrid``). Not part of
+    ``OutputSpec``: it changes the shape of the stores, and with it the plan."""
+    save: str = "original"  # "original" (no regridding), "regridded" or "both" (two stores)
+    step: float = 1.5  # spacing of the new grid in degrees, one of ``regrid.STEPS``
+    min_valid: float = 0.3  # share (0-1) of a new cell's area that must hold data; below it the cell is missing
+
+
+@dataclass
 class DownloadSpec:
     key: str | None = None  # API key name; None = default key
     connections: int = 8
@@ -190,6 +199,7 @@ class JobSpec:
     output: OutputSpec = field(default_factory=OutputSpec)
     download: DownloadSpec = field(default_factory=DownloadSpec)
     cds: CdsSpec = field(default_factory=CdsSpec)
+    regrid: RegridSpec = field(default_factory=RegridSpec)
     rename: dict[str, str] = field(default_factory=dict)  # variable -> output base name
     # several datasets into one store: each part is downloaded in turn into the same repository (same time axis
     # and grid), then exported once. Empty = the single dataset above. See ``part_spec``.
@@ -210,11 +220,27 @@ class JobSpec:
         parts = [_make(PartSpec, p) for p in d.pop("parts", None) or [] if isinstance(p, dict)]
         return _make(cls, d, time=t, area=_make(AreaSpec, a), output=_make(OutputSpec, d.pop("output", None)),
                      download=_make(DownloadSpec, d.pop("download", None)), cds=_make(CdsSpec, d.pop("cds", None)),
-                     parts=parts)
+                     regrid=_make(RegridSpec, d.pop("regrid", None)), parts=parts)
 
     @property
     def combined(self) -> bool:
         return bool(self.parts)
+
+    def stores(self) -> list["JobSpec"]:
+        """The job as seen by each store it writes, in order: itself, or for "both" grids one job for the original
+        and one for the regridded copy (``<name>_1p5deg``), each with its own paths."""
+        if self.regrid.save != "both":
+            return [self]
+        import copy
+
+        out = []
+        for save in ("original", "regridded"):
+            s = copy.deepcopy(self)
+            s.regrid.save = save
+            out.append(s)
+        # no dot in the name: the paths of a store are told apart by their suffix
+        out[1].output.name += f"_{self.regrid.step:g}deg".replace(".", "p")
+        return out
 
     def part_spec(self, i: int) -> "JobSpec":
         """The single-dataset job that part ``i`` is: the part's dataset and variables, the job's time, area,

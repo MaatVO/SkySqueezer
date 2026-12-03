@@ -187,12 +187,12 @@ def compression_ratio(plan, measured: float | None = None) -> float:
 
     Hourly values keep the source's 13-bit precision even when stored "lossless", so they compress about as
     well as the source chunks on Earth Data Hub (``measured``, from the connection test, when available).
-    Statistics have full mantissas and compress much less unless bit-rounded."""
+    Statistics and area averages have full mantissas and compress much less unless bit-rounded."""
     o = plan.spec.output
     if o.compressor == "none":
         return 1.0
     rounded = o.keepbits is not None and o.keepbits <= 13
-    if plan.spec.time.freq == "none" or rounded:
+    if (plan.spec.time.freq == "none" and not getattr(plan, "regridded", False)) or rounded:
         r = measured if measured else 0.2
         if o.keepbits is not None and o.keepbits < 13:
             r *= 0.6 + 0.4 * o.keepbits / 13

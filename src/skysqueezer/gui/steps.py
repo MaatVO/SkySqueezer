@@ -15,7 +15,7 @@ FORMATS = {"zarr": "Zarr", "both": "Zarr + Icechunk", "icechunk": "Icechunk"}
 TIME_KEYS = ("start", "end", "start_hour", "end_hour", "freq", "hours", "tz_offset")
 AREA_KEYS = ("mode", "west", "south", "east", "north", "points", "lon_convention", "grid", "grid_custom")
 OUTPUT_KEYS = ("directory", "name", "out_format", "target_mode", "target_store", "extend_direction", "lossless",
-               "keepbits", "chunk_layout", "dtype", "compressor", "clevel", "shuffle", "sharding", "extra_attrs")
+               "keepbits", "chunk_layout", "dtype", "compressor", "clevel", "shuffle", "sharding", "extra_attrs", "regrid", "regrid_step", "regrid_valid")
 STATUS = {"done": ("Done", "ok"), "defaults": ("Defaults", "muted"), "todo": ("Empty", "muted"),
           "pending": ("Loading", "muted"), "error": ("Check", "warn")}
 
@@ -111,6 +111,8 @@ def output_step(f: dict, defaults: dict) -> tuple[str, str]:
         return "done", f"Extend {store} {f.get('extend_direction', 'forward')}"
     path = f"{(f.get('directory') or '').rstrip('/')}/{f.get('name') or ''}"
     line = f"New store · {FORMATS.get(f.get('out_format'), f.get('out_format'))} · {path}"
+    if f.get("regrid") in ("regridded", "both") and f.get("mode") != "points":
+        line += f" · {'original and ' if f['regrid'] == 'both' else ''}regridded to {_num(f.get('regrid_step'))}°"
     return ("defaults" if _same(f, defaults, OUTPUT_KEYS) else "done"), line
 
 

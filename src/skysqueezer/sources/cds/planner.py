@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from ...job import JobSpec
-from ...planner import PlanError
+from ...planner import PlanError, make_regridder
 from .client import canonical, request_hash
 
 DEFAULT_LIMIT = 60_000.0  # until costing tells the dataset's own
@@ -248,6 +248,17 @@ class CdsPlan:
 
     def _space(self):
         a, d = self.spec.area, self.desc
+        if self.spec.regrid.save != "original":
+            from ...projection import rectangular
+            from .output import dataset_projection
+
+            if not self.convert:
+                raise PlanError("this dataset is kept as delivered: it cannot be regridded")
+            if a.mode == "points":
+                raise PlanError("points cannot be regridded: choose a box or the whole globe")
+            if not rectangular(dataset_projection(self.dataset)):
+                raise PlanError("only rectangular latitude/longitude grids can be regridded: this dataset is on a "
+                                "projected grid. Save the original grid")
         self.area: list[float] | None = None  # N, W, S, E as sent to CDS
         self.grid: str | None = None
         grid = self.spec.cds.grid
@@ -266,6 +277,15 @@ class CdsPlan:
             if east < west:  # crosses the antimeridian: CDS accepts east beyond 180
                 east += 360
             box = (a.north, west, a.south, east)
+            if self.spec.regrid.save != "original" and d.get("area") is not None:
+                # a new cell centred in the box needs source cells outside it; the original is cut to the box later
+                cell = max([float(x) for x in grid or grid_step(d) or []] or [0.25])
+                pad = self.spec.regrid.step / 2 + cell
+                box = (min(90.0, a.north + pad), west - pad, max(-90.0, a.south - pad), east + pad)
+                if box[3] - box[1] >= 360:
+                    box = (box[0], -180.0, box[2], 180.0 - cell)
+                elif box[1] < -180:  # the CDS takes east beyond 180, not west beyond -180
+                    box = (box[0], box[1] + 360, box[2], box[3] + 360)
         elif a.mode == "global":
             box = None
         else:
@@ -293,6 +313,11 @@ class CdsPlan:
             if dlat <= 0 or dlon <= 0:
                 raise PlanError("grid spacing must be positive")
             self.grid = f"{dlon:g}/{dlat:g}"  # MARS order: east-west increment first
+        if self.spec.regrid.save != "original" and d.get("area") is not None and (grid or grid_step(d)):
+            from .output import _regular_grid
+
+            g = _regular_grid(self)
+            make_regridder(self.spec, g.lat, g.lon)  # refused now rather than after hours in the queue
         # grid points per field (for the size estimate); None when unknown
         self.points = None
         step = [float(grid[0]), float(grid[-1])] if grid else native

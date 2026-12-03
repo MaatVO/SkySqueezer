@@ -88,6 +88,10 @@ Choose exactly which geographical data you need:
 
 Bounding-box selection is antimeridian-safe, making it suitable for regions crossing the ±180° longitude boundary.
 
+### 🧮 Regridding
+
+Save a coarser grid (0.5°, 1°, 1.5°, 2.5° or 5°) instead of the original one, or beside it as a second store. Each new cell is the average of the area it covers, so totals such as rainfall are kept (first-order conservative regridding, as in [WeatherBench 2](https://github.com/google-research/weatherbench2)). Available for rectangular latitude/longitude grids; see [storage](docs/storage.md#regridding).
+
 ### 📊 Download planning and cost estimation
 
 Understand the cost of a download before starting it.
@@ -800,7 +804,7 @@ This prevents the application from performing uncached metadata requests, making
 ## Notes and Limitations
 
 - Supported Zarr layouts include `(time, lat, lon)`, `(time, level, lat, lon)` with a level chunk size of 1, and static `(lat, lon)` arrays.
-- One download job writes to one Icechunk repository. Do not run multiple jobs targeting the same output repository.
+- One download job writes to its own Icechunk repository (two when it saves both grids). Do not run multiple jobs targeting the same output repository.
 - Daily sums of accumulated ERA5 variables use the observations whose `valid_time` falls within the selected day. This corresponds to hours 00–23 UTC, adjusted for the configured UTC offset. ECMWF daily totals conventionally use hours 01–24, so an appropriate offset should be applied when reproducing that convention.
 - CDS queue waits are outside the application's control and vary from seconds to hours for the same request, so the application does not forecast how long a CDS job takes; the job card shows the waits as they happen.
 - CDS results stay available for a limited time (a few days). A job paused for longer requests them again, which is usually served by the CDS cache.
@@ -841,6 +845,7 @@ SkySqueezer builds upon the open scientific data ecosystem and the infrastructur
 - **[netCDF4](https://unidata.github.io/netcdf4-python/)** — NetCDF reading (CDS products without GRIB).
 - **[Zarr](https://zarr.dev/)** — scalable storage for multidimensional scientific data.
 - **[Icechunk](https://icechunk.io/)** — transactional storage and versioning for chunked scientific datasets.
+- **[WeatherBench 2](https://github.com/google-research/weatherbench2)** — the conservative regridding method.
 - **[Xarray](https://xarray.dev/)** — tools for working with labelled multidimensional arrays.
 
 The project is independently developed and is not an official Earth Data Hub or Copernicus application.
