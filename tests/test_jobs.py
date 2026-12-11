@@ -137,3 +137,22 @@ def test_job_file_shapes_load_the_same_spec(tmp_path):
     for bad in ([1, 2], {"spec": "x"}, {"hello": 1}, {"dataset": "x", "time": "soon"}):
         with pytest.raises(ValueError, match="job file"):
             JobSpec.parse(bad)
+
+
+def test_cli_resume_with_another_key(home, fake_edh, monkeypatch):
+    """Over SSH, without the app: continue a stopped job with another key."""
+    import json
+
+    import pytest
+
+    from skysqueezer import cli, keys
+
+    keys.add_key("second", "test-key", quota=100_000)
+    d = runner.create_job(_spec(fake_edh, home / "out"))
+    launched = []
+    monkeypatch.setattr(runner, "launch", lambda job: launched.append(job) or 4242)
+    cli.main(["resume", d.name, "--key", "second"])
+    meta = json.loads((d / "job.json").read_text())
+    assert launched == [d] and meta["spec"]["download"]["key"] == "second" and meta["runs"][-1]["key"] == "second"
+    with pytest.raises(SystemExit, match="unknown API key"):
+        cli.main(["resume", d.name, "--key", "nope"])

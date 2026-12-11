@@ -78,6 +78,8 @@ def main(argv=None):
         if name == "resume":
             x.add_argument("--foreground", action="store_true")
             x.add_argument("--connections", type=int)
+            x.add_argument("--key", help="continue with this API key (by name), e.g. when the job's key is out of "
+                                         "requests; the job keeps using it from then on")
     x = sub.add_parser("export", help="export a job's Icechunk repository to plain Zarr"); x.add_argument("job")
     x = sub.add_parser("_worker"); x.add_argument("job")
     sub.add_parser("agent", help=argparse.SUPPRESS)  # used by the app over SSH
@@ -287,6 +289,19 @@ def main(argv=None):
         job = runner.resolve(a.job)
         if a.connections:
             runner.set_control(job, connections=a.connections)
+        if a.key:
+            from . import service
+
+            st = runner.status(job)
+            if st.get("alive"):
+                sys.exit(f"job {job.name} is running: pause it first (sks-dl pause {job.name}), then resume it "
+                         f"with --key")
+            try:
+                k = service._resume_key(st.get("spec") or {}, a.key)
+            except ValueError as e:
+                sys.exit(str(e))
+            service._set_job_key(job, k)
+            print(f"continuing with key '{k.name}'")
         if a.foreground:
             sys.exit(0 if runner.run_foreground(job, verbose=True) == "completed" else 1)
         print(f"resumed in the background (pid {runner.launch(job)})")

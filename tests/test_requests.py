@@ -97,3 +97,28 @@ def test_only_the_needed_chunks_are_requested(home, fake_edh):
         else:
             tiles = len(np.unique(p.lat_idx // CY)) * len(np.unique(p.lon_idx // CX))
         assert p.n_requests == 2 * n_t * tiles, (area.mode, p.n_requests, n_t, tiles)
+
+
+def test_a_job_running_into_a_new_month_starts_its_quota_again(home, monkeypatch):
+    """The count made in December must not stop a job in January (it would then wait for the February reset)."""
+    from datetime import datetime, timezone
+
+    import pytest
+
+    from skysqueezer import quota
+    from skysqueezer.http import QuotaReached
+
+    now = {"t": datetime(2026, 12, 31, 23, 0, tzinfo=timezone.utc)}
+    real = quota.month_key
+    monkeypatch.setattr(quota, "month_key", lambda n=None: real(n or now["t"]))
+    quota.add("fp", 440)
+    c = RequestCounter("fp", limit=450, flush_every=5)
+    for _ in range(10):
+        c.reserve()
+    with pytest.raises(QuotaReached):
+        c.reserve()
+    now["t"] = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    for _ in range(400):  # January: the whole allowance again
+        c.reserve()
+    c.flush()
+    assert quota.used("fp") == 400 and c.month_used == 400

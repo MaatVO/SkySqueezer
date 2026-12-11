@@ -613,16 +613,16 @@ class Engine:
                     processed["current"] = u.index
                     t0 = time.time()
                     self._process_unit(u, pool)
+                    with self._state_lock:
+                        self.state["units_done"].append(base + u.index)
+                    processed["n"] += 1
+                    self.save_state()  # before the spool is cleared: a crash in between never downloads it again
                     for c in plan.unit_needs[u.index]:
                         if plan.chunk_last_unit[c] <= u.index:
                             p = self.chunk_path(c)
                             for q in (p, p.with_suffix(p.suffix + ".miss")):
                                 if q.exists():
                                     q.unlink()
-                    with self._state_lock:
-                        self.state["units_done"].append(base + u.index)
-                    processed["n"] += 1
-                    self.save_state()
                     self.log.info(self._part_prefix() + f"unit {u.index + 1}/{len(plan.units)} committed ({self._unit_label(u)}) "
                                   f"in {time.time() - t0:.1f}s")
             except Exception as e:

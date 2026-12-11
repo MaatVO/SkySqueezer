@@ -26,9 +26,15 @@ class RequestCounter:
         self.flush_every = flush_every
         self._pending = 0
         self._lock = threading.Lock()
+        self.month = quota.month_key()
         self.month_used = quota.used(fingerprint)
 
     def reserve(self) -> None:
+        if quota.month_key() != self.month:  # a new month while the job runs: its quota starts again
+            self.flush()  # the few requests not yet written count in the new month
+            with self._lock:
+                self.month = quota.month_key()
+                self.month_used = quota.used(self.fp) + self._pending
         with self._lock:
             if self.limit is not None and self.month_used + 1 > self.limit:
                 raise QuotaReached(f"local quota limit {self.limit} reached ({self.month_used} used this month)")
