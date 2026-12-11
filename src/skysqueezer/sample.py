@@ -49,9 +49,14 @@ MASK_CONTRAST = 0.3  # the empty share must differ this much between sea and lan
 RAW_TTL = 2 * 86400  # sampled chunks a job may reuse instead of downloading them again (recent data can be revised)
 
 
+def raw_name(chunk_url: str) -> str:
+    """The file name ``raw_path`` gives a chunk; touches no disk (``raw_path`` creates the cache folder each call)."""
+    return hashlib.sha256(chunk_url.encode()).hexdigest()
+
+
 def raw_path(chunk_url: str):
     """Where the sample keeps the bytes of a chunk it downloaded (``.miss`` suffix: absent on the server)."""
-    return cache_dir() / "samples" / "raw" / hashlib.sha256(chunk_url.encode()).hexdigest()
+    return cache_dir() / "samples" / "raw" / raw_name(chunk_url)
 
 
 def _keep_raw(chunk_url: str, data: bytes | None) -> None:

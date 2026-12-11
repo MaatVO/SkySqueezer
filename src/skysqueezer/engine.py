@@ -574,14 +574,28 @@ class Engine:
         return base / f"part{self.part}" if self.spec.combined else base
 
     def chunk_path(self, c) -> Path:
-        var, _, t, li, ty, tx = c
-        parts = [var] + ([str(li)] if li is not None else [])
-        name = f"{'s' if t is None else t}.{ty}.{tx}"
-        return self.spool_dir().joinpath(*parts, name)
+        return self.spool_dir().joinpath(*self._chunk_rel(c).split("/"))
 
-    def chunk_present(self, c) -> bool:
+    def chunk_present(self, c, listing: set[str] | None = None) -> bool:
+        """Downloaded (or known absent) already. ``listing`` (from ``spool_listing``) avoids two stats per chunk."""
+        if listing is not None:
+            rel = self._chunk_rel(c)
+            return rel in listing or rel + ".miss" in listing
         p = self.chunk_path(c)
         return p.exists() or p.with_suffix(p.suffix + ".miss").exists()
+
+    def _chunk_rel(self, c) -> str:
+        var, _, t, li, ty, tx = c
+        return "/".join([var] + ([str(li)] if li is not None else []) + [f"{'s' if t is None else t}.{ty}.{tx}"])
+
+    def spool_listing(self) -> set[str]:
+        """Every file in the spool, relative and '/'-joined: a few directory listings instead of a stat per chunk.
+        On NFS a job of 720k requests spent ~50 min stat-ing its empty spool before the first download."""
+        root, out = self.spool_dir(), set()
+        for d, _, files in os.walk(root):
+            rel = Path(d).relative_to(root).as_posix()
+            out.update(files if rel == "." else (f"{rel}/{f}" for f in files))
+        return out
 
     def load_chunk(self, c, vp: VarPlan) -> np.ndarray:
         p = self.chunk_path(c)
@@ -599,28 +613,46 @@ class Engine:
             a = a.reshape(a.shape[0], a.shape[2], a.shape[3])
         return a
 
-    def _adopt_sampled(self, todo) -> int:
-        """Move chunks the sample already downloaded (recently) into the spool: no request is spent twice."""
-        from .sample import RAW_TTL, raw_path
+    def _adopt_sampled(self, todo, listing: set[str]) -> int:
+        """Move chunks the sample already downloaded (recently) into the spool: no request is spent twice.
+        ``listing`` (the spool's files) gains what is moved in."""
+        from .sample import RAW_TTL, raw_name, raw_path
 
         plan, n, now = self.plan, 0, time.time()
+        raw_dir = raw_path("").parent
+        fresh = set()  # names in the sample cache young enough to reuse: one listing, not two stats per chunk
+        try:
+            with os.scandir(raw_dir) as it:
+                for e in it:
+                    try:
+                        if now - e.stat().st_mtime <= RAW_TTL:
+                            fresh.add(e.name)
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        if not fresh:
+            return 0
         for u in todo:
+            if self.stop_event.is_set():
+                break
             for c in plan.unit_needs[u.index]:
-                if self.chunk_present(c):
+                if self.chunk_present(c, listing):
                     continue
                 vp = plan.vars[c[1]]
-                src = raw_path(vp.chunk_url(plan.ds.url, c[2], c[3], c[4], c[5]))
-                for q, miss in ((src, False), (src.with_suffix(".miss"), True)):
+                name = raw_name(vp.chunk_url(plan.ds.url, c[2], c[3], c[4], c[5]))  # no disk access per chunk
+                for q, miss in ((raw_dir / name, False), (raw_dir / (name + ".miss"), True)):
+                    if q.name not in fresh:
+                        continue
                     try:
-                        if not q.exists() or now - q.stat().st_mtime > RAW_TTL:
-                            continue
                         p = self.chunk_path(c)
                         p.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(str(q), str(p.with_suffix(p.suffix + ".miss") if miss else p))
-                        n += 1
-                        break
                     except OSError:
                         continue
+                    listing.add(self._chunk_rel(c) + (".miss" if miss else ""))
+                    n += 1
+                    break
         return n
 
     # ---------------------------------------------------------------- pipeline
@@ -636,13 +668,21 @@ class Engine:
         lock = threading.Lock()
         need: dict[tuple, list[int]] = {}
         remaining = {}
-        adopted = self._adopt_sampled(todo)
+        # a pause or cancel during these startup scans must not wait for them to finish (it once waited ~50 min)
+        listing = self.spool_listing()
+        self.control_stop()
+        if self.stop_event.is_set():
+            return
+        adopted = self._adopt_sampled(todo, listing)
         if adopted:
             self.log.info(f"reusing {adopted} chunks downloaded by the sample")
+        self.control_stop()
         for u in todo:
+            if self.stop_event.is_set():
+                return
             missing = 0
             for c in plan.unit_needs[u.index]:
-                if not self.chunk_present(c):
+                if not self.chunk_present(c, listing):
                     need.setdefault(c, []).append(u.index)
                     missing += 1
             remaining[u.index] = missing

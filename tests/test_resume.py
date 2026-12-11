@@ -75,3 +75,23 @@ def test_detached_process(home, fake_edh):
         time.sleep(0.5)
     assert st["status"] == "completed", (job / "log.txt").read_text()
     assert spec.zarr_path.exists()
+
+
+def test_cancel_during_startup_scan_stops_before_downloading(home, fake_edh, monkeypatch):
+    """A cancel from the app (control.json) while the worker scans its spool takes effect then, not after the scan
+    (on NFS a 720k-request job once ignored the cancel for ~50 min there)."""
+    import json
+
+    spec = _spec(fake_edh, home, "s")
+    job = runner.create_job(spec)
+    orig = engine.Engine.spool_listing
+
+    def listing_then_cancel(self):
+        (job / "control.json").write_text(json.dumps({"action": "cancel"}))
+        return orig(self)
+
+    monkeypatch.setattr(engine.Engine, "spool_listing", listing_then_cancel)
+    start = len(fake_edh.requests)
+    assert runner.run_foreground(job) == "cancelled"
+    assert not [p for p in fake_edh.requests[start:] if "/c/" in p and ("/t2m/" in p or "/tp/" in p)]
+    assert runner.status(job)["units_done"] == []

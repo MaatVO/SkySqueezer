@@ -270,3 +270,79 @@ def test_export_verified_and_corruption_detected(home, fake_edh):
         store.verify_export = orig
     assert {p: p.stat().st_mtime for p in s.zarr_path.rglob("*") if p.is_file()} == before
     assert not s.zarr_path.with_name(s.zarr_path.name + ".partial").exists()
+
+
+def test_job_reuses_sampled_chunks(home, fake_edh):
+    """Chunks the sample fetched move into the job's spool (found by listing, not by a stat per chunk): never
+    requested twice, and the output is still exact."""
+    import asyncio
+
+    from skysqueezer import catalog, sample
+    from skysqueezer.http import RequestCounter
+    from skysqueezer.planner import Plan
+
+    key = keys.get_key("test")
+    s = spec(fake_edh, home / "out", time=TimeSpec("2019-11-10", "2019-11-30", "none"))
+    ds = catalog.load_dataset(fake_edh.url, key.secret)
+    c = RequestCounter(key.fingerprint)
+    before = len(fake_edh.requests)  # the fake server is shared with earlier tests
+    asyncio.run(sample.run(Plan(s, ds), key.secret, c, n=4))
+    c.flush()
+    sampled = {p for p in fake_edh.requests[before:] if "/t2m/c/" in p}
+    assert sampled
+    first = len(fake_edh.requests)
+    job = create_job(s)
+    assert run_foreground(job) == "completed"
+    assert "reusing" in (job / "log.txt").read_text()
+    again = [p for p in fake_edh.requests[first:] if p in sampled]
+    assert again == []
+    tt = times(fake_edh)
+    i = np.where((tt >= "2019-11-10") & (tt < "2019-12-01"))[0]
+    lon_order = np.argsort((fake_edh.lon + 180) % 360 - 180, kind="stable")
+    got = xr.open_zarr(s.zarr_path, consolidated=True).t2m.values
+    np.testing.assert_array_equal(got, fake_edh.data["t2m"][i][:, :, lon_order])
+
+
+def test_startup_scan_touches_disk_once_not_per_chunk(home, fake_edh, monkeypatch):
+    """Before the first download the job checks every chunk against the spool and the sample cache. On NFS each
+    disk access costs ~1 ms, so for 720k chunks any per-chunk stat or mkdir meant an hour of silence."""
+    import asyncio
+    import os
+    import pathlib
+
+    from skysqueezer import catalog, engine, sample
+    from skysqueezer.http import RequestCounter
+    from skysqueezer.planner import Plan
+
+    key = keys.get_key("test")
+    s = spec(fake_edh, home / "out", variables=["t2m", "tp"], time=TimeSpec("2019-11-01", "2019-12-31", "none"))
+    c = RequestCounter(key.fingerprint)
+    asyncio.run(sample.run(Plan(s, catalog.load_dataset(fake_edh.url, key.secret)), key.secret, c, n=2))
+    c.flush()
+    calls = {"n": 0, "chunks": 0}
+    counting = {"on": False}
+
+    def count(f):
+        def wrapped(*a, **kw):
+            if counting["on"]:
+                calls["n"] += 1
+            return f(*a, **kw)
+        return wrapped
+
+    for name in ("exists", "is_dir", "is_file", "mkdir", "stat"):
+        monkeypatch.setattr(pathlib.Path, name, count(getattr(pathlib.Path, name)))
+    monkeypatch.setattr(os, "stat", count(os.stat))
+    orig = engine.Engine._adopt_sampled
+
+    def measured(self, todo, listing):
+        calls["chunks"] = sum(len(self.plan.unit_needs[u.index]) for u in todo)
+        counting["on"] = True
+        try:
+            return orig(self, todo, listing)
+        finally:
+            counting["on"] = False
+
+    monkeypatch.setattr(engine.Engine, "_adopt_sampled", measured)
+    assert run_foreground(create_job(s)) == "completed"
+    assert calls["chunks"] > 20
+    assert calls["n"] < 30, calls  # a few per adopted chunk (2 sampled) and the folders: none per chunk
