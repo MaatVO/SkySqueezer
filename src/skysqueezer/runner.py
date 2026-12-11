@@ -300,6 +300,22 @@ def _run_with_storage(make) -> str:
             return status
 
 
+def record_key(job_dir: Path, name: str, why: str | None = None) -> None:
+    """Record in job.json the key (by name; never the secret) the job runs with from now on, who chose it and when.
+    ``why``: set when the worker switched by itself (``download.rotate_keys``)."""
+    meta = read_json(Path(job_dir) / "job.json", None, dict)
+    if not meta or not isinstance(meta.get("spec"), dict):
+        raise ValueError(f"job {Path(job_dir).name}: job.json is missing or damaged")
+    meta["spec"].setdefault("download", {})["key"] = name
+    runs = meta.get("runs") if isinstance(meta.get("runs"), list) else []
+    run = {"by": whoami(), "key": name, "at": datetime.now().isoformat(timespec="seconds")}
+    if why:
+        run["auto"] = why
+    runs.append(run)
+    meta["runs"] = runs[-50:]
+    write_json_atomic(Path(job_dir) / "job.json", meta)
+
+
 def set_control(job_dir: Path, **kw) -> None:
     ctl = read_json(Path(job_dir) / "control.json", {}, dict)
     ctl.update(kw)

@@ -30,12 +30,13 @@ import zarr
 
 from . import catalog, chunking, keys, netstore, quota, regrid, sources, store
 from .aggregate import bitround, reduce_periods
-from .http import EDHClient, Fatal, QuotaReached, RequestCounter
+from .http import EDHClient, Fatal, KeyRefused, QuotaReached, RequestCounter
 from .job import JobSpec
 from .planner import Plan, Unit, VarPlan, combined_summary, store_plans
 from .util import human_bytes, read_json, write_json_atomic
 
 MAX_CONNECTIONS = 64
+ROTATE_RECHECK_S = 60  # while waiting for the quota with rotate_keys: how often to look for a key added since
 TAGS = ("", "_regridded")  # ends of the state flags of a job's first and second store (``JobSpec.stores``)
 
 
@@ -202,15 +203,17 @@ class Engine:
             if self._done_before():
                 return "completed"
             src = sources.require_jobs(spec.source)
-            key = keys.get_key(spec.download.key, src.id)
-            limit = int(key.quota * spec.download.quota_safety)
-            self.counter = RequestCounter(key.fingerprint, limit=limit)
-            self.key = key
+            self.key = keys.get_key(spec.download.key, src.id)
+            self.counter = RequestCounter(self.key.fingerprint, limit=self._limit(self.key))
+            if self._rotating() and not self._usable(self.key):  # out of requests before the run starts
+                nxt = self._next_key()
+                if nxt:
+                    self._switch(nxt, self._why_out(self.key))
             if spec.combined:
                 return self._run_parts()
             info = catalog.dataset_info(spec)
             url = info["url"]
-            ds = catalog.load_dataset(url, key.secret, counter=self.counter, info=info)
+            ds = catalog.load_dataset(url, self.key.secret, counter=self.counter, info=info)
             self.plan = plan = Plan(spec, ds)
             for w in plan.warnings:
                 self.log.warning(w)
@@ -237,6 +240,66 @@ class Engine:
         finally:
             if hasattr(self, "counter"):
                 self.counter.flush()
+
+    # ---------------------------------------------------------------- keys (download.rotate_keys)
+    def _limit(self, k: keys.ApiKey) -> int | None:
+        return None if k.quota is None else int(k.quota * self.spec.download.quota_safety)
+
+    def _rotating(self) -> bool:
+        return bool(self.spec.download.rotate_keys) and self.key.quota is not None
+
+    def _refused(self) -> set[str]:
+        """Fingerprints of keys Earth Data Hub refused this month (kept in state.json, so a resume skips them)."""
+        month = quota.month_key()
+        return {fp for fp, m in (self.state.get("keys_refused") or {}).items() if m == month}
+
+    def _usable(self, k: keys.ApiKey) -> bool:
+        """Whether a key has requests left this month by this app's count, and was not refused this month."""
+        if k.fingerprint in self._refused():
+            return False
+        limit = self._limit(k)
+        return limit is None or quota.used(k.fingerprint) < limit
+
+    def _why_out(self, k: keys.ApiKey) -> str:
+        if k.fingerprint in self._refused():
+            return f"Earth Data Hub refused key '{k.name}' this month"
+        return f"key '{k.name}' reached its limit ({self._limit(k):,} requests this month)"
+
+    def _next_key(self) -> keys.ApiKey | None:
+        """The next key (of the account running the job) to continue with: ``rotate_pool`` order, else the Keys
+        page order; one with requests left, never one with the same secret as the current key."""
+        mine = keys.list_keys(self.key.provider)
+        pool = self.spec.download.rotate_pool
+        if pool:
+            by = {k.name: k for k in mine}
+            mine = [by[n] for n in pool if n in by]
+        seen = {self.key.fingerprint}
+        for k in mine:
+            if k.fingerprint in seen:
+                continue
+            seen.add(k.fingerprint)
+            if self._usable(k):
+                return k
+        return None
+
+    def _switch(self, k: keys.ApiKey, why: str, client: EDHClient | None = None) -> None:
+        """Continue with key ``k``: its own request count and limit; recorded in job.json and state.json."""
+        from .runner import record_key
+
+        old = self.key
+        self.counter.flush()
+        self.key, self.counter = k, RequestCounter(k.fingerprint, limit=self._limit(k))
+        if client is not None:  # no await in between: no request goes out with one key's secret and other's count
+            client.secret, client.counter = k.secret, self.counter
+        self.spec.download.key = k.name
+        try:
+            record_key(self.dir, k.name, why)
+        except (OSError, ValueError) as e:
+            self.log.warning(f"could not record the key in job.json: {e}")
+        switches = list(self.state.get("key_switches") or [])
+        switches.append({"from": old.name, "to": k.name, "at": now_iso(), "why": why})
+        self.save_state(key=k.name, key_switches=switches[-50:])
+        self.log.warning(f"{why}: continuing with key '{k.name}'")
 
     def _run_parts(self) -> str:
         """A combined job: every part (dataset) in turn into the same repository, then one export.
@@ -596,6 +659,8 @@ class Engine:
         quota_ok.set()
         conn = int(self.control().get("connections") or spec.download.connections)
         limiter = Limiter(conn)
+        rot_lock = asyncio.Lock()
+        told = set()  # keys already reported as having no successor
         work_q: asyncio.Queue = asyncio.Queue()
         stats = {"bytes": 0, "req": 0}
         history = deque(maxlen=60)  # (time, bytes, requests) samples for rates
@@ -657,9 +722,18 @@ class Engine:
                 try:
                     async with limiter:
                         data = await client.get(url)
-                except QuotaReached:
-                    quota_ok.clear()
+                except QuotaReached as e:
+                    if not await rotate(e.fp):
+                        quota_ok.clear()
                     await work_q.put(c)
+                    continue
+                except KeyRefused as e:
+                    if await rotate(keys.fingerprint(e.secret), e):
+                        await work_q.put(c)
+                        continue
+                    self.errors.append(str(e))
+                    self.log.error(str(e))
+                    self.request_stop("error")
                     continue
                 except Fatal as e:
                     self.errors.append(str(e))
@@ -688,6 +762,27 @@ class Engine:
                     continue
                 stats["req"] += 1
                 chunk_done(c)
+
+        async def rotate(fp: str | None, refused: KeyRefused | None = None) -> bool:
+            """The key ``fp`` ran out (QuotaReached) or was refused: True when the request can be retried (another
+            worker switched already, or this switches to the next key), False when nothing is left to switch to."""
+            async with rot_lock:
+                if fp != self.key.fingerprint:
+                    return True
+                if not self._rotating():
+                    return False
+                if refused is not None:
+                    self.save_state(keys_refused={**(self.state.get("keys_refused") or {}), fp: quota.month_key()})
+                why = (f"Earth Data Hub refused key '{self.key.name}' (HTTP {refused.status})" if refused is not None
+                       else self._why_out(self.key))
+                nxt = self._next_key()
+                if nxt is None:
+                    if fp not in told:
+                        told.add(fp)
+                        self.log.warning(f"{why}; no other key has requests left")
+                    return False
+                self._switch(nxt, why, client)
+                return True
 
         # ---------- producer with backpressure
         async def producer():
@@ -749,9 +844,20 @@ class Engine:
                 return
             self.log.warning(msg + f"; waiting for the reset at {reset:%Y-%m-%d %H:%M} UTC")
             self.save_state(status="waiting_quota", message=f"waiting for quota reset {reset:%Y-%m-%d %H:%M} UTC")
+            looked = time.monotonic()
             while datetime.now(timezone.utc) < reset + _grace() and not self.stop_event.is_set():
                 await asyncio.sleep(5)
                 self.control_stop()  # e.g. a colleague takes the job over with their key
+                if self._rotating() and time.monotonic() - looked >= ROTATE_RECHECK_S:
+                    looked = time.monotonic()  # a key added while the job waits
+                    async with rot_lock:
+                        nxt = self._next_key()
+                        if nxt:
+                            self._switch(nxt, self._why_out(self.key), client)
+                    if nxt:
+                        self.save_state(status="running", message=f"continuing with key '{nxt.name}'")
+                        quota_ok.set()
+                        return
             if self.stop_event.is_set():
                 return
             self.counter.flush()

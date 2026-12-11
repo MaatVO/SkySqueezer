@@ -14,7 +14,20 @@ class Fatal(Exception):
 
 
 class QuotaReached(Exception):
-    """The local safety limit for this month's quota was reached."""
+    """The local safety limit for this month's quota was reached (``fp``: the key's fingerprint)."""
+
+    def __init__(self, msg: str, fp: str | None = None):
+        super().__init__(msg)
+        self.fp = fp
+
+
+class KeyRefused(Fatal):
+    """Earth Data Hub refused the key (HTTP 401 or 403): rejected, no access, or its quota used up on the server.
+    ``secret``: the key the request was sent with."""
+
+    def __init__(self, msg: str, status: int, secret: str):
+        super().__init__(msg)
+        self.status, self.secret = status, secret
 
 
 class RequestCounter:
@@ -37,7 +50,8 @@ class RequestCounter:
                 self.month_used = quota.used(self.fp) + self._pending
         with self._lock:
             if self.limit is not None and self.month_used + 1 > self.limit:
-                raise QuotaReached(f"local quota limit {self.limit} reached ({self.month_used} used this month)")
+                raise QuotaReached(f"local quota limit {self.limit} reached ({self.month_used} used this month)",
+                                   self.fp)
             self.month_used += 1
             self._pending += 1
             flush = self._pending >= self.flush_every
@@ -115,19 +129,21 @@ class EDHClient:
     async def get(self, url: str, missing_ok: bool = True) -> bytes | None:
         """GET ``url``. Returns ``None`` for 404 when ``missing_ok`` (absent Zarr chunk = fill value)."""
         for attempt in range(1, self.retries + 1):
-            if self.counter:
-                self.counter.reserve()
+            counter, secret = self.counter, self.secret  # both change together when the job switches keys
+            if counter:
+                counter.reserve()
             try:
-                auth = {"Authorization": f"Bearer {self.secret}"} if key_allowed(url) else {}
+                auth = {"Authorization": f"Bearer {secret}"} if key_allowed(url) else {}
                 async with self.session.get(url, proxy=self.proxy, headers=auth) as r:
                     if r.status == 404 and missing_ok:
                         return None
                     if r.status == 404:
                         raise Fatal(f"HTTP 404 for {url}: not found")
                     if r.status == 401:
-                        raise Fatal(f"HTTP 401 for {url}: API key rejected")
+                        raise KeyRefused(f"HTTP 401 for {url}: API key rejected", 401, secret)
                     if r.status == 403:
-                        raise Fatal(f"HTTP 403 for {url}: access denied or server-side quota exhausted")
+                        raise KeyRefused(f"HTTP 403 for {url}: access denied or server-side quota exhausted", 403,
+                                         secret)
                     if r.status == 429 or r.status >= 500:
                         raise aiohttp.ClientResponseError(r.request_info, r.history, status=r.status,
                                                           message=r.reason or "")

@@ -700,18 +700,7 @@ def _resume_key(spec: dict, key: str | None) -> keys.ApiKey:
 
 def _set_job_key(d: Path, k: keys.ApiKey) -> None:
     """Record the key (by name; never the secret) the next run uses, and who resumed with it."""
-    from datetime import datetime
-
-    from .util import read_json, write_json_atomic
-
-    meta = read_json(d / "job.json", None, dict)
-    if not meta or not isinstance(meta.get("spec"), dict):
-        raise ValueError(f"job {d.name}: job.json is missing or damaged")
-    meta["spec"].setdefault("download", {})["key"] = k.name
-    runs = meta.get("runs") if isinstance(meta.get("runs"), list) else []
-    runs.append({"by": runner.whoami(), "key": k.name, "at": datetime.now().isoformat(timespec="seconds")})
-    meta["runs"] = runs[-50:]
-    write_json_atomic(d / "job.json", meta)
+    runner.record_key(d, k.name)
 
 
 def job_resume(jid: str, key: str | None = None) -> dict:

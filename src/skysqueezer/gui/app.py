@@ -181,11 +181,16 @@ def job_forecast(s: dict) -> tuple[str, str]:
     room = max(0, limit - used)
     when = f"in about {human_duration(room / rate)}" if room / rate >= 60 else "soon"
     reset = next_reset()
-    waits = ((s.get("spec") or {}).get("download") or {}).get("wait_for_quota", True)
+    dl = (s.get("spec") or {}).get("download") or {}
+    waits = dl.get("wait_for_quota", True)
     months = math.ceil((left - room) / limit)
     then = (f"then waits for the reset on {reset.day} {reset:%b} and continues" if waits else
             f"then pauses until you resume it after the reset on {reset.day} {reset:%b}")
     plural = "s" if months != 1 else ""
+    if dl.get("rotate_keys"):
+        return (f"key reaches its limit {when}",
+                f"At the current speed this job reaches its key's monthly limit {when}, then continues with your "
+                f"next key that has requests left. When no key has any, it {then.removeprefix('then ')}.")
     return (f"reaches quota limit {when}",
             f"At the current speed this job reaches the monthly quota limit {when}, {then}. "
             f"It needs about {months} monthly reset{plural} to finish.")
@@ -727,7 +732,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         "dtype": "float32", "compressor": "blosc-zstd", "clevel": 5, "shuffle": "shuffle", "sharding": False, "prune_history": True,
         "shard_auto": True, "shard_time": 1, "shard_space": 4, "extra_attrs": "",
         "key": None, "connections": 8, "spool_dir": "", "max_spool_gb": 20.0, "min_free_gb": 10.0,
-        "quota_safety": 0.9, "wait_for_quota": True, "memory_gb": 16.0,
+        "quota_safety": 0.9, "wait_for_quota": True, "memory_gb": 16.0, "rotate_keys": False, "rotate_pool": [],
         # Climate Data Store
         "source": "edh", "cds_options": {}, "grid": "native", "grid_custom": 0.5, "max_inflight": 4,
         "pack": "auto", "max_request_gb": 10.0,
@@ -1315,6 +1320,12 @@ def build_page(be, local: bool = False, embedded: bool = False):
                             with ui.row().classes("items-center gap-1 no-wrap") as wait_row:
                                 ui.switch("Wait for quota reset").bind_value(f, "wait_for_quota")
                                 tip("At the limit: wait for the reset on the 1st and continue. Off: pause the job.")
+                            with ui.row().classes("items-center gap-1 no-wrap") as rotate_row:
+                                ui.switch("Switch to my other keys").bind_value(f, "rotate_keys")
+                                tip("When the key runs out (its limit here, or Earth Data Hub refuses it), continue "
+                                    "with your next Earth Data Hub key that has requests left, in the order of the "
+                                    "Keys page. Each switch is written in the job's log. Only when no key has "
+                                    "requests left does the setting above apply.")
                     with ui.column().classes("w-full gap-3 edh-tour-launch"):
                         launch_btn = ui.button("Launch job", icon="rocket_launch").props(
                             "unelevated no-caps size=lg").classes("edh-primary-btn w-full")
@@ -1734,7 +1745,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         var_table.update()
         if cds:
             f["target_mode"] = "create"
-        for el in (conn_row, sample_row, quota_row, wait_row):
+        for el in (conn_row, sample_row, quota_row, wait_row, rotate_row):
             el.set_visibility(not cds)
         cds_settings.set_visibility(cds)
         combine_row.set_visibility(not cds)
@@ -2388,7 +2399,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
             download=DownloadSpec(key=f["key"], connections=int(f["connections"] or 1),
                                   spool_dir=f["spool_dir"] or None, max_spool_gb=float(f["max_spool_gb"] or 20),
                                   min_free_gb=float(f["min_free_gb"] or 0), quota_safety=float(f["quota_safety"]),
-                                  wait_for_quota=f["wait_for_quota"], memory_gb=float(f["memory_gb"] or 16)),
+                                  wait_for_quota=f["wait_for_quota"], memory_gb=float(f["memory_gb"] or 16),
+                                  rotate_keys=bool(f.get("rotate_keys")), rotate_pool=list(f.get("rotate_pool") or [])),
         )
 
     def block_launch(reason: str = "", **kw):
@@ -2734,7 +2746,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                  f"{share:.1f}× this month's remaining {left:,}").classes(f"text-caption text-{color}")
             if k and share > 1:
                 months = -(-(s["requests"] - left) // max(1, int(k["quota"] * f["quota_safety"])))
-                ui.label(f"Needs about {months} more monthly reset(s). " +
+                ui.label((f"Needs more than this key's {left:,} requests left this month: the job continues "
+                          f"with your other keys, then " + ("waits for the reset." if f["wait_for_quota"] else
+                                                            "pauses at the limit.")) if f.get("rotate_keys") else
+                         f"Needs about {months} more monthly reset(s). " +
                          ("The job waits for each reset and continues." if f["wait_for_quota"] else
                           "The job pauses at the limit.")).classes("text-caption text-warning")
             with ui.grid(columns=2).classes("w-full gap-3"):
@@ -3759,7 +3774,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                  regrid_valid=round(100 * spec_.regrid.min_valid, 4),
                  key=known_key(dl.key, src), connections=dl.connections, spool_dir=dl.spool_dir or "",
                  max_spool_gb=dl.max_spool_gb, min_free_gb=dl.min_free_gb, quota_safety=dl.quota_safety,
-                 wait_for_quota=dl.wait_for_quota, memory_gb=dl.memory_gb)
+                 wait_for_quota=dl.wait_for_quota, memory_gb=dl.memory_gb, rotate_keys=dl.rotate_keys,
+                 rotate_pool=list(dl.rotate_pool))
         if src == "cds":
             f["levels"] = [f"{x:g}" for x in (spec_.levels or [])]
             f["chunk_layout"] = o.chunk_layout if o.chunk_layout in ("auto", "timeseries", "maps") else "auto"
@@ -4000,7 +4016,7 @@ _WATCHED = ("extra", "start", "end", "start_hour", "end_hour", "freq", "hours", 
             "lon_convention", "directory", "name", "out_format", "target_mode", "target_store", "extend_direction", "keepbits", "lossless", "chunk_layout",
             "chunk_time", "chunk_lat", "chunk_lon", "chunk_points", "dtype", "compressor", "clevel", "shuffle",
             "sharding", "shard_auto", "shard_time", "shard_space", "prune_history", "extra_attrs", "connections",
-            "quota_safety", "wait_for_quota", "memory_gb", "key", "grid", "grid_custom", "max_inflight", "pack",
+            "quota_safety", "wait_for_quota", "rotate_keys", "memory_gb", "key", "grid", "grid_custom", "max_inflight", "pack",
             "max_request_gb", "regrid", "regrid_step", "regrid_valid")
 
 
