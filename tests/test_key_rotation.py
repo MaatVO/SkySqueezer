@@ -10,7 +10,7 @@ from collections import Counter
 import pytest
 from aiohttp import web
 
-from skysqueezer import engine, keys, quota, runner
+from skysqueezer import engine, http, keys, quota, runner
 from skysqueezer.job import AreaSpec, DownloadSpec, JobSpec, OutputSpec, TimeSpec
 
 SECRETS = {"a": "key-a", "b": "key-b", "c": "key-c"}
@@ -52,6 +52,11 @@ class MultiKey:
 
     def chunks(self, secret=None):
         return [p for s, p in self.hits if "/c/" in p and (secret is None or s == secret)]
+
+
+@pytest.fixture(autouse=True)
+def quick_retries(monkeypatch):
+    monkeypatch.setattr(http, "backoff", lambda attempt: 0.02)
 
 
 @pytest.fixture

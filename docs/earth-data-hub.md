@@ -89,9 +89,16 @@ processor thread waits for a unit, decodes, cuts and aggregates it, commits it a
 When every unit is committed, the job sets the final attributes and exports to Zarr (see [Storage](storage.md)).
 
 **HTTP.** [http.py](../src/skysqueezer/http.py) sends the key as a bearer token, follows the proxy
-environment variables, and retries network errors, HTTP 429 and 5xx up to 6 times with exponential backoff and
-jitter (at most 5 minutes between tries). 401 (bad key), 403 (access denied or server-side quota used up) and
-404 on metadata stop the job: retrying cannot fix them.
+environment variables, and retries network errors and 5xx up to 6 times with exponential backoff and jitter (at
+most 5 minutes between tries). A connection that sends nothing for 60 seconds counts as a network error. 401 (bad
+key) and 404 on metadata stop the job: retrying cannot fix them. Refusals are tried 4 times, because a single one
+can be a hiccup of the server, and what the server wrote goes to the log:
+- **403** (no access to the dataset) then stops the job;
+- **429** (the month's requests are used up, [says Earth Data
+  Hub](https://earthdatahub.destine.eu/docs/help/troubleshooting.html)) then counts as the quota limit: the job waits
+  for the reset and asks the server again every hour, or stops as `paused_quota` without `wait_for_quota`.
+
+With `rotate_keys`, a key refused either way is replaced by the next one.
 
 **Chunk decoding.** [codecs.py](../src/skysqueezer/codecs.py) decodes raw Zarr v3 chunks by following the
 array's own codec chain, so no Zarr store object is opened over HTTP.

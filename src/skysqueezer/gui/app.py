@@ -110,8 +110,11 @@ def job_error_text(error: str) -> str:
     if "api key rejected" in low:
         return "Earth Data Hub rejected the API key. Check the key in the Keys tab, then Resume."
     if "http 403" in low:
-        return ("Earth Data Hub refused access, possibly because the quota for this key is used up. "
-                "Check the quota page, then Resume.")
+        return ("Earth Data Hub refused access several times in a row (HTTP 403). It can be temporary: Resume later. "
+                "If it comes back, check that your account may use this dataset.")
+    if "http 429" in low:
+        return ("Earth Data Hub says this month's requests are used up. Check its quota page; Resume after the monthly "
+                "reset.")
     if "http 404" in low:
         return "Earth Data Hub could not find part of this dataset (HTTP 404). The Log shows the address."
     if "giving up on" in low:

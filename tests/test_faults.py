@@ -152,6 +152,104 @@ def test_key_rejected_midway_fails_then_resumes(home, faulty, fake_edh, fast_ret
     _expect(fake_edh, s)
 
 
+def test_one_403_does_not_stop_the_job(home, faulty, fake_edh, fast_retries):
+    """11 Dec 2026: one HTTP 403 in 160,000 requests stopped a job whose key was fine."""
+    faulty.hook = lambda p, n: web.Response(status=403, text="<h1>403 Forbidden</h1> busy, test-key") \
+        if "t2m/c/1/0/0" in p and n == 1 else None
+    s = _spec(faulty, home, "k403once")
+    job = runner.create_job(s)
+    assert _run_bounded(job) == "completed", (job / "log.txt").read_text()[-1500:]
+    _expect(fake_edh, s)
+    log = (job / "log.txt").read_text()
+    assert "server said: 403 Forbidden busy" in log and "test-key" not in log
+
+
+def test_a_lasting_403_stops_the_job(home, faulty, fast_retries):
+    from skysqueezer import http
+
+    faulty.hook = lambda p, n: web.Response(status=403) if "t2m/c/1/0/0" in p else None
+    job = runner.create_job(_spec(faulty, home, "k403"))
+    assert _run_bounded(job) == "failed"
+    assert "403" in runner.status(job)["error"]
+    assert max(n for p, n in faulty.hits.items() if "t2m/c/1/0/0" in p) == http.REFUSED_TRIES
+
+
+def test_429_waits_for_the_quota_and_asks_again(home, faulty, fake_edh, fast_retries, monkeypatch):
+    from skysqueezer import engine
+
+    monkeypatch.setattr(engine, "SERVER_RECHECK_S", 0.5)
+    out, seen = {"on": True}, []
+    faulty.hook = lambda p, n: web.Response(status=429) if out["on"] and "t2m/c/1/" in p else None
+    s = _spec(faulty, home, "k429")
+    job = runner.create_job(s)
+
+    def raise_quota():
+        for _ in range(600):
+            if runner.status(job).get("status") == "waiting_quota":
+                seen.append(True)
+                out["on"] = False
+                return
+            threading.Event().wait(0.05)
+
+    threading.Thread(target=raise_quota, daemon=True).start()
+    assert _run_bounded(job) == "completed", (job / "log.txt").read_text()[-1500:]
+    assert seen
+    _expect(fake_edh, s)
+
+
+def test_429_pauses_when_not_waiting_for_the_quota(home, faulty, fast_retries):
+    faulty.hook = lambda p, n: web.Response(status=429) if "t2m/c/1/" in p else None
+    job = runner.create_job(_spec(faulty, home, "k429p", download=DownloadSpec(
+        key="test", connections=3, min_free_gb=0.1, wait_for_quota=False)))
+    assert _run_bounded(job) == "paused_quota"
+
+
+def test_a_silent_connection_is_dropped_and_retried(fake_edh, monkeypatch):
+    """A server that accepts the request and then sends nothing held up a whole unit for 5 minutes."""
+    from skysqueezer import http
+
+    monkeypatch.setattr(http, "READ_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(http, "backoff", lambda attempt: 0.01)
+    n, retries = {"n": 0}, []
+
+    async def go():
+        async def handler(request):
+            n["n"] += 1
+            if n["n"] == 1:
+                await asyncio.sleep(5)
+            return web.Response(body=b"data")
+
+        app = web.Application()
+        app.router.add_get("/x", handler)
+        r = web.AppRunner(app, shutdown_timeout=0.1)
+        await r.setup()
+        site = web.TCPSite(r, "127.0.0.1", 0)
+        await site.start()
+        async with http.EDHClient("test-key") as c:
+            c.on_retry = retries.append
+            t0 = time.monotonic()
+            data = await c.get(f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/x")
+            took = time.monotonic() - t0
+        await r.cleanup()
+        return data, took
+
+    data, took = asyncio.run(go())
+    assert data == b"data" and took < 3 and len(retries) == 1 and "Timeout" in retries[0]
+
+
+def test_huge_pages_are_off_unless_asked_for():
+    import subprocess
+    import sys
+
+    code = ("import skysqueezer, numpy as np\n"
+            "from numpy._core import multiarray as m\n"
+            "print(int(m._set_madvise_hugepage(True)))")
+    env = {k: v for k, v in os.environ.items() if k != "NUMPY_MADVISE_HUGEPAGE"}
+    got = [subprocess.run([sys.executable, "-c", code], env=e, capture_output=True, text=True, check=True).stdout.strip()
+           for e in (env, {**env, "NUMPY_MADVISE_HUGEPAGE": "1"})]
+    assert got == ["0", "1"]
+
+
 def test_sigkill_then_resume(home, faulty, fake_edh):
     s = _spec(faulty, home, "kill9", variables=["t2m", "tp"], time=TimeSpec("2019-11-05", "2019-12-15", "none"))
     # slow the server so the kill lands mid-run

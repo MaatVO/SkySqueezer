@@ -30,12 +30,13 @@ import zarr
 
 from . import catalog, chunking, keys, netstore, quota, regrid, sources, store
 from .aggregate import bitround, reduce_periods
-from .http import EDHClient, Fatal, KeyRefused, QuotaReached, RequestCounter
+from .http import EDHClient, Fatal, KeyRefused, QuotaReached, QuotaUsedUp, RequestCounter
 from .job import JobSpec
 from .planner import Plan, Unit, VarPlan, combined_summary, store_plans
 from .util import human_bytes, read_json, write_json_atomic
 
 MAX_CONNECTIONS = 64
+SERVER_RECHECK_S = 3600  # while waiting because the server says the quota is used up: how often to ask it again
 ROTATE_RECHECK_S = 60  # while waiting for the quota with rotate_keys: how often to look for a key added since
 TAGS = ("", "_regridded")  # ends of the state flags of a job's first and second store (``JobSpec.stores``)
 
@@ -700,6 +701,7 @@ class Engine:
         conn = int(self.control().get("connections") or spec.download.connections)
         limiter = Limiter(conn)
         rot_lock = asyncio.Lock()
+        server_out: dict = {}  # "url": a request the server answered with "quota used up" (HTTP 429)
         told = set()  # keys already reported as having no successor
         work_q: asyncio.Queue = asyncio.Queue()
         stats = {"bytes": 0, "req": 0}
@@ -764,6 +766,14 @@ class Engine:
                         data = await client.get(url)
                 except QuotaReached as e:
                     if not await rotate(e.fp):
+                        quota_ok.clear()
+                    await work_q.put(c)
+                    continue
+                except QuotaUsedUp as e:  # wait for it like for the local limit: the job is fine
+                    if not await rotate(keys.fingerprint(e.secret), e):
+                        if quota_ok.is_set():
+                            self.log.warning(str(e))
+                        server_out["url"] = url
                         quota_ok.clear()
                     await work_q.put(c)
                     continue
@@ -876,15 +886,16 @@ class Engine:
 
         async def handle_quota():
             reset = quota.next_reset()
-            msg = (f"local quota limit reached ({self.counter.month_used}/{self.counter.limit} requests this "
-                   f"month)")
+            by_server = server_out.pop("url", None)
+            msg = ("Earth Data Hub says this month's requests are used up" if by_server else
+                   f"local quota limit reached ({self.counter.month_used}/{self.counter.limit} requests this month)")
             if not spec.download.wait_for_quota:
                 self.log.warning(msg + "; pausing (resume after the monthly reset)")
                 self.request_stop("quota")
                 return
             self.log.warning(msg + f"; waiting for the reset at {reset:%Y-%m-%d %H:%M} UTC")
             self.save_state(status="waiting_quota", message=f"waiting for quota reset {reset:%Y-%m-%d %H:%M} UTC")
-            looked = time.monotonic()
+            looked = asked = time.monotonic()
             while datetime.now(timezone.utc) < reset + _grace() and not self.stop_event.is_set():
                 await asyncio.sleep(5)
                 self.control_stop()  # e.g. a colleague takes the job over with their key
@@ -898,6 +909,13 @@ class Engine:
                         self.save_state(status="running", message=f"continuing with key '{nxt.name}'")
                         quota_ok.set()
                         return
+                if by_server and time.monotonic() - asked >= SERVER_RECHECK_S:
+                    asked = time.monotonic()  # the quota may have been raised, or the answer was temporary
+                    if await server_answers(by_server):
+                        self.save_state(status="running", message="Earth Data Hub answers again; continuing")
+                        self.log.info("Earth Data Hub answers again; continuing")
+                        quota_ok.set()
+                        return
             if self.stop_event.is_set():
                 return
             self.counter.flush()
@@ -905,6 +923,15 @@ class Engine:
             self.save_state(status="running", message="quota reset; continuing")
             self.log.info("monthly quota reset; continuing")
             quota_ok.set()
+
+        async def server_answers(url: str) -> bool:
+            """Whether Earth Data Hub serves ``url`` again (one chunk, fetched again later by a worker)."""
+            try:
+                await client.get(url)
+                return True
+            except Exception as e:  # noqa: BLE001 - any failure means: keep waiting
+                self.log.info(f"still waiting: {e}")
+                return False
 
         async def watch_stop():
             n = 0

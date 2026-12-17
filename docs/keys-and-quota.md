@@ -33,8 +33,9 @@ A `keys.json` written before the app had sources has no source on its keys: they
 
 ## Earth Data Hub quota
 
-Earth Data Hub gives each key a monthly allowance (500,000 requests by default; `sks-dl keys quota NAME N` sets
-another) and does not tell API-key clients how much is left. So the app counts its own requests
+Earth Data Hub gives each user a monthly allowance (500,000 requests by default; `sks-dl keys quota NAME N` sets
+another). It is [per user, not per key](https://earthdatahub.destine.eu/docs/data-access.html#quotas): a second key
+of the same account adds nothing. The server does not tell API-key clients how much is left. So the app counts its own requests
 ([quota.py](../src/skysqueezer/quota.py)).
 
 - **Where:** `~/.local/share/sks-dl/usage.json`, per key fingerprint and calendar month (UTC). The file is locked

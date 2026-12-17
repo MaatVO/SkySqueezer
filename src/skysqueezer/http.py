@@ -2,11 +2,17 @@
 
 import asyncio
 import random
+import re
 import threading
 
 import aiohttp
 
 from . import quota
+
+
+READ_TIMEOUT_S = 60  # no byte for this long: the connection hangs, and the chunk is requested again
+CONNECT_TIMEOUT_S = 30
+REFUSED_TRIES = 4  # HTTP 403 and 429: one can be a hiccup of the server, so only an answer that persists counts
 
 
 class Fatal(Exception):
@@ -22,12 +28,35 @@ class QuotaReached(Exception):
 
 
 class KeyRefused(Fatal):
-    """Earth Data Hub refused the key (HTTP 401 or 403): rejected, no access, or its quota used up on the server.
+    """Earth Data Hub refused the key: rejected (HTTP 401) or, try after try, no access (HTTP 403).
     ``secret``: the key the request was sent with."""
 
     def __init__(self, msg: str, status: int, secret: str):
         super().__init__(msg)
         self.status, self.secret = status, secret
+
+
+class QuotaUsedUp(KeyRefused):
+    """Earth Data Hub kept answering HTTP 429: the account's requests for this month are used up."""
+
+
+def backoff(attempt: int) -> float:
+    """Seconds to wait after try number ``attempt`` failed."""
+    return min(300, 3 * 2 ** attempt) * (0.75 + random.random() / 2)
+
+
+async def _answer(r: aiohttp.ClientResponse, secret: str) -> str:
+    """What the server wrote with a refusal, as one short line for the log ('' when nothing readable)."""
+    try:
+        text = (await r.content.read(4000)).decode("utf-8", "replace")
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        text = ""
+    text = " ".join(re.sub(r"<[^>]*>", " ", text).split())
+    if secret:
+        text = text.replace(secret, "***")
+    retry = r.headers.get("Retry-After")
+    said = (f"; server said: {text[:300]}" if text else "") + (f"; Retry-After: {retry[:40]}" if retry else "")
+    return said
 
 
 class RequestCounter:
@@ -113,7 +142,8 @@ class EDHClient:
     async def __aenter__(self):
         self.session = aiohttp.ClientSession(
             headers={"User-Agent": "skysqueezer"},  # the key is added per request, see key_allowed
-            timeout=aiohttp.ClientTimeout(total=self.timeout),
+            timeout=aiohttp.ClientTimeout(total=self.timeout, sock_connect=CONNECT_TIMEOUT_S,
+                                          sock_read=READ_TIMEOUT_S),
             connector=aiohttp.TCPConnector(limit=max(1, self.connections), ttl_dns_cache=600),
             trust_env=False,  # True would also inject ~/.netrc auth and clash with the Bearer header
         )
@@ -141,10 +171,17 @@ class EDHClient:
                         raise Fatal(f"HTTP 404 for {url}: not found")
                     if r.status == 401:
                         raise KeyRefused(f"HTTP 401 for {url}: API key rejected", 401, secret)
-                    if r.status == 403:
-                        raise KeyRefused(f"HTTP 403 for {url}: access denied or server-side quota exhausted", 403,
-                                         secret)
-                    if r.status == 429 or r.status >= 500:
+                    if r.status in (403, 429):
+                        said = await _answer(r, secret)
+                        if attempt >= min(REFUSED_TRIES, self.retries):
+                            if r.status == 429:
+                                raise QuotaUsedUp(f"HTTP 429 for {url}: this month's requests are used up, says "
+                                                  f"Earth Data Hub{said}", 429, secret)
+                            raise KeyRefused(f"HTTP 403 for {url}: access denied, {attempt} times in a row{said}", 403,
+                                             secret)
+                        raise aiohttp.ClientResponseError(r.request_info, r.history, status=r.status,
+                                                          message=(r.reason or "") + said)
+                    if r.status >= 500:
                         raise aiohttp.ClientResponseError(r.request_info, r.history, status=r.status,
                                                           message=r.reason or "")
                     r.raise_for_status()
@@ -156,7 +193,7 @@ class EDHClient:
             except Exception as e:
                 if attempt == self.retries:
                     raise Fatal(f"giving up on {url} after {attempt} attempts: {type(e).__name__} {e}") from e
-                wait = min(300, 3 * 2 ** attempt) * (0.75 + random.random() / 2)
+                wait = backoff(attempt)
                 if self.on_retry:
                     self.on_retry(f"retry {attempt}/{self.retries - 1} in {wait:.0f}s for {url}: "
                                   f"{type(e).__name__} {getattr(e, 'status', '')} {e}")
