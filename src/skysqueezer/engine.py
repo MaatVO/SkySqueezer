@@ -386,11 +386,13 @@ class Engine:
             done = store.extension_done(repo, self.job_id)  # committed with the resize: never extend twice
             if done is None:
                 plans = getattr(self, "plans", None) or self.plan
+                if gone := store.undo_abandoned(repo):
+                    self.log.warning(f"took back the unfinished extension of {gone}, a job that no longer exists")
                 problem = store.check_extension(repo, plans, direction)
                 if problem:
                     raise Fatal(f"cannot extend {path.name}: {problem}")
                 done = store.extend_repo(repo, plans, direction, self.job_id,
-                                         memory_gb=self.spec.download.memory_gb)
+                                         memory_gb=self.spec.download.memory_gb, job_dir=self.dir)
             # a store in another layout than the download's: the new period goes to a staging group first
             self.stage_group = store.STAGE if done.get("staged") and not done.get("merged") else None
             self.time_offset = 0 if self.stage_group else done["offset"]

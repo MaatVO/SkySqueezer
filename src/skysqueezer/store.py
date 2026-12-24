@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import math
 import shutil
+import socket
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -598,7 +599,8 @@ def update_extended_attrs(repo: ic.Repository, plan: Plan, job_id: str, extra: d
         attrs.update(extra)
     ext = g.attrs.get("edh_extensions") or {}
     if job_id in ext:
-        attrs["edh_extensions"] = {**ext, job_id: {**ext[job_id], "finished": True}}
+        rec = {k: v for k, v in ext[job_id].items() if k not in ("host", "job_dir")}
+        attrs["edh_extensions"] = {**ext, job_id: {**rec, "finished": True}}
     g.attrs.update(attrs)
     s.commit("job extension complete")
 
@@ -628,6 +630,20 @@ def undo_extension(repo: ic.Repository, job_id: str) -> bool:
         return False
     repo.reset_branch("main", rec["base"])
     return True
+
+
+def undo_abandoned(repo: ic.Repository) -> str | None:
+    """Take back an unfinished extension nobody can resume: its job folder was on this machine and is gone (deleted
+    while the store's disk was away, or by hand). Returns that job."""
+    g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    job = _unfinished(g)
+    rec = g.attrs["edh_extensions"][job] if job else {}
+    if not rec.get("job_dir") or rec.get("host") != socket.gethostname():
+        return None
+    folder = Path(rec["job_dir"])
+    if folder.exists() or not folder.parent.is_dir():  # the whole jobs folder away: a disk not connected
+        return None
+    return job if undo_extension(repo, job) else None
 
 
 def inspect_icechunk_for_extend(target_path: Path | str) -> dict:
@@ -786,6 +802,8 @@ def _check_extension(g: zarr.Group, plan: Plan, direction: str) -> str | None:
             return f"the target store has no '{name}' coordinate"
         have = np.asarray(g[name][:], dtype="f8")
         want = np.asarray(want, dtype="f8")
+        if name == "longitude" and have.shape == want.shape:  # -180 and 180 are one meridian
+            want = have + (want - have + 180) % 360 - 180
         if have.shape != want.shape or not np.allclose(have, want, equal_nan=True):
             return (f"the area differs from the target store ({name}: {have.size} values in the store, "
                     f"{want.size} in this job): use the same area and grid as the store")
@@ -841,7 +859,7 @@ def _shift_later(arr, old_len: int, by: int, budget_bytes: float) -> None:
 
 
 def extend_repo(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str, job_id: str | None = None,
-                memory_gb: float = 16.0) -> dict:
+                memory_gb: float = 16.0, job_dir: Path | None = None) -> dict:
     """Make room for the new periods in every array of ``plan`` (all the parts' plans for a combined job), in
     one commit. A backward extension moves the old data later in time within ``memory_gb``."""
     plans = plan if isinstance(plan, list) else [plan]
@@ -901,6 +919,8 @@ def extend_repo(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str, 
                              dimension_names=a.metadata.dimension_names)
     result = {"old_len": old_len, "new_len": new_len, "offset": offset, "direction": direction, "staged": staged,
               "finished": False, "base": base}
+    if job_dir:  # until it is finished: see ``undo_abandoned``
+        result |= {"host": socket.gethostname(), "job_dir": str(Path(job_dir).resolve())}
     g.attrs["edh_status"] = "incomplete"  # until ``update_extended_attrs``
     if job_id:  # same commit as the resize, so it is all-or-nothing
         g.attrs["edh_extensions"] = {**(g.attrs.get("edh_extensions") or {}), job_id: result}

@@ -3,11 +3,13 @@ taken back when the unfinished job is deleted."""
 
 import copy
 import json
+import shutil
 
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import zarr
 
 from skysqueezer import cli, engine, runner, store
 from skysqueezer.job import AreaSpec, DownloadSpec, JobSpec, OutputSpec, PartSpec, TimeSpec, resolve_names
@@ -144,6 +146,44 @@ def test_deleting_an_unfinished_extension_takes_it_back(home, fake_edh, monkeypa
     check(fake_edh, base, BASE)
     run(extension(base, AFTER))
     check(fake_edh, base, BASE, AFTER)
+
+
+@pytest.mark.parametrize("how", ["store away", "by hand", "other machine"])
+def test_an_extension_whose_job_is_gone_does_not_block_the_store(home, fake_edh, monkeypatch, how):
+    base = spec(fake_edh, home)
+    run(base)
+    with monkeypatch.context() as m:
+        if how == "other machine":
+            m.setattr(store.socket, "gethostname", lambda: "elsewhere")
+        job = stopped(monkeypatch, extension(base, AFTER))
+    if how == "store away":
+        base.icechunk_path.rename(home / "away")
+        runner.delete(job)
+        (home / "away").rename(base.icechunk_path)
+    else:
+        shutil.rmtree(job)
+    new = create_job(extension(base, AFTER))
+    if how == "other machine":  # the job may well be there
+        assert run_foreground(new) == "failed" and "not finished" in status(new)["error"]
+        return
+    assert run_foreground(new) == "completed", status(new)["error"]
+    check(fake_edh, base, BASE, AFTER)
+    rec = opened(base)["icechunk"].attrs["edh_extensions"][new.name]
+    assert rec["finished"] and "job_dir" not in rec and "host" not in rec
+
+
+def test_minus_180_and_180_are_the_same_meridian(home, fake_edh):
+    base = spec(fake_edh, home)
+    base.area = AreaSpec("bbox", west=171, east=180, south=0, north=9)
+    run(base)
+    repo = store.open_repo(base.icechunk_path)
+    s = repo.writable_session("main")
+    lon = zarr.open_group(s.store, mode="r+")["longitude"]
+    assert lon[-1] == 180
+    lon[-1] = -180.0  # as an older version labelled it
+    s.commit("old label")
+    run(extension(base, AFTER))
+    assert opened(base)["icechunk"].longitude.values[-1] == -180
 
 
 def test_deleting_a_finished_extension_keeps_its_data(home, fake_edh):
