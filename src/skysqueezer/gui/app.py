@@ -27,7 +27,7 @@ from ..runner import ACTIVE
 from ..quota import next_reset
 from ..job import (COMPRESSORS, FREQS, STATS, AreaSpec, CdsSpec, DownloadSpec, JobSpec, OutputSpec, PartSpec, Point,
                    RegridSpec, TimeSpec)
-from ..util import human_bytes, human_duration
+from ..util import human_bytes, human_duration, level_number
 from .. import sources as data_sources
 from . import logo, regrid_help, structure, tour
 from .auth import TokenMiddleware
@@ -1594,7 +1594,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if lv:
             level_select.props(f'label="{"Pressure levels (hPa)" if lv["field"] == "pressure_level" else lv["field"].replace("_", " ").capitalize()}"')
             level_select.options = lv["values"]
-            level_select.value = [l for l in f["levels"] if l in lv["values"]]
+            nums = {level_number(x) for x in f["levels"]}  # a job file says 15 where this dataset's form says 15_m
+            level_select.value = [x for x in lv["values"] if level_number(x) in nums]
             level_select.update()
         level_row.set_visibility(bool(lv))
         render_cds_box(d)

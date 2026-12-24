@@ -2,7 +2,7 @@
 
 POSIX uses ``fcntl.flock`` (advisory, whole file). Windows has no ``fcntl``: ``msvcrt.locking`` takes a mandatory
 lock on a byte range, so the lock is put on one byte far past the end of the file, where it never blocks reading
-or writing the file's content (``usage.json`` is read and written under its own lock).
+or writing the file's content.
 """
 
 import os
@@ -20,11 +20,12 @@ else:
 _LOCK_OFFSET = 1 << 30  # Windows: the locked byte, beyond any file this app locks
 
 
-def lock(fd: int, blocking: bool = True) -> None:
+def lock(fd: int, blocking: bool = True, shared: bool = False) -> None:
     """Exclusive lock on the open file ``fd`` (released by ``unlock``, closing it, or the holder dying).
-    Without ``blocking``, raises ``BlockingIOError`` when another holder has it."""
+    Without ``blocking``, raises ``BlockingIOError`` when another holder has it. ``shared``: compatible with other
+    shared locks (not on Windows, where every lock is exclusive)."""
     if not WINDOWS:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (0 if blocking else fcntl.LOCK_NB))
         return
     while True:
         try:

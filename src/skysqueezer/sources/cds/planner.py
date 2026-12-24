@@ -33,6 +33,7 @@ import pandas as pd
 
 from ...job import FREQS, STATS, JobSpec
 from ...planner import PlanError, check_area, make_regridder
+from ...util import level_number
 from .client import canonical, request_hash
 
 DEFAULT_LIMIT = 60_000.0  # until costing tells the dataset's own
@@ -114,12 +115,6 @@ def _level_str(v) -> str:
     except (TypeError, ValueError):
         return str(v)
     return str(int(f)) if f.is_integer() else str(v)
-
-
-def level_number(v) -> float | None:
-    """The number of a form's level: ``850`` and ``15_m`` (heights above the ground) alike; None when it has none."""
-    m = re.match(r"\s*(-?\d+(?:\.\d+)?)", str(v))
-    return float(m.group(1)) if m else None
 
 
 @dataclass

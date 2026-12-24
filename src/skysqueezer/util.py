@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -85,3 +86,9 @@ def human_duration(seconds: float | None) -> str:
     if m:
         return f"{m}m {s}s"
     return f"{s}s"
+
+
+def level_number(v) -> float | None:
+    """The number of a form's level: ``850`` and ``15_m`` (heights above the ground) alike; None when it has none."""
+    m = re.match(r"\s*(-?\d+(?:\.\d+)?)", str(v))
+    return float(m.group(1)) if m else None

@@ -42,15 +42,24 @@ def file_lock(path: Path):
         os.close(fd)
 
 
+LOCK_WAIT = 1.0  # s
+
+
 def hold_run_lock(job_dir: Path) -> int | None:
-    """Taken by the worker for its whole life: a second worker of the same job cannot start. None if held."""
+    """Taken by the worker for its whole life: a second worker of the same job cannot start. None if held.
+    Asking for a job's status holds the lock for an instant too (``run_lock_held``): only a lock that stays held is
+    another worker's."""
     fd = os.open(Path(job_dir) / "run.lock", os.O_RDWR | os.O_CREAT, 0o666)
-    try:
-        oscompat.lock(fd, blocking=False)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    return fd
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            oscompat.lock(fd, blocking=False)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() > end:
+                os.close(fd)
+                return None
+            time.sleep(0.01)
 
 
 def run_lock_held(job_dir: Path) -> bool:
@@ -59,7 +68,7 @@ def run_lock_held(job_dir: Path) -> bool:
         return False
     fd = os.open(p, os.O_RDWR)
     try:
-        oscompat.lock(fd, blocking=False)
+        oscompat.lock(fd, blocking=False, shared=True)
         oscompat.unlock(fd)
         return False
     except BlockingIOError:

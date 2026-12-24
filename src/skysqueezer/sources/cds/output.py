@@ -24,9 +24,9 @@ from ... import regrid
 from ...job import STATS
 from ...planner import PlanError, Unit, make_regridder, use_new_grid
 from ...paths import cache_dir
-from ...util import read_json, write_json_atomic
+from ...util import level_number, read_json, write_json_atomic
 from .grib import Grid, Message, match_variables
-from .planner import NATIVE_POINTS, CdsPlan, grid_step, level_number
+from .planner import NATIVE_POINTS, CdsPlan, grid_step
 
 TIME_UNITS = "hours since 1900-01-01 00:00:00"
 LEVEL_DIMS = {"pressure_level": "isobaricInhPa", "model_level": "hybrid", "height_level": "heightAboveGround",
