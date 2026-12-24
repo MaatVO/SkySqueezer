@@ -24,7 +24,8 @@ The structure and the coordinates cost a few requests per dataset per day of cac
 cache even when it is old and never fetches.
 
 Each variable knows its default statistic: accumulated fields (precipitation, radiation and similar) are summed
-over a period, the others averaged.
+over a period, directions and codes (wind direction, precipitation type) take the first value, because they cannot
+be averaged, and the others are averaged.
 
 ## 2. Plan
 

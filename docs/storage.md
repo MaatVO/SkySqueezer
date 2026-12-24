@@ -117,9 +117,14 @@ The *Grid* setting of the Climate Data Store, in the Area step, is something els
 
 Earth Data Hub jobs can append to an existing store (`target_mode = "extend"`), **forward** (after its last time)
 or **backward** (before its first). Before anything is resized, `check_extension` refuses a job that would not
-fit: the store must have every variable of the job, the same area, grid, points and levels, and the new period
-must not repeat any time. The repository is then resized along `valid_time`, the new units are committed as
-usual, and the export writes the whole store again. A resumed job never extends the repository twice.
+fit: the job and the store must have the same dataset, variables, statistics, time step, UTC offset, area, grid,
+points and levels, and the new period must not repeat any time. The repository is then resized along
+`valid_time`, the new units are committed as usual, and the export writes the whole store again. A resumed job
+never extends the repository twice.
+
+While an extension is unfinished, the store's `edh_status` is `incomplete` and no other job can extend or export
+it: resume the job, or delete it. **Deleting an unfinished extension job puts the store back as it was before.**
+Deleting a finished one leaves the store alone.
 
 Climate Data Store jobs cannot extend a store yet.
 
