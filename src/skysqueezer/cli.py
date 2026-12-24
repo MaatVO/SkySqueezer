@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import os
 import sys
 
 from .util import human_bytes, human_duration
@@ -13,6 +14,14 @@ def _p(obj):
     print(json.dumps(obj, indent=2, default=str))
 
 
+def _confirm(question: str) -> bool:
+    try:
+        return input(question).strip().lower() == "y"
+    except EOFError:  # no terminal to answer from
+        print("no answer; use --yes to skip this question", file=sys.stderr)
+        return False
+
+
 def cmd_worker(a):
     from .runner import run_foreground
 
@@ -20,6 +29,29 @@ def cmd_worker(a):
 
 
 def main(argv=None):
+    """Run a command. What a user can cause (a wrong name, a missing file, no network) ends in one line, not in a
+    traceback; ``SKS_DL_DEBUG=1`` shows it all."""
+    import aiohttp
+
+    from .http import Fatal
+    from .sources.cds.client import CDSError
+
+    try:
+        _main(argv)
+        sys.stdout.flush()
+    except BrokenPipeError:  # sks-dl log … | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (ValueError, KeyError, OSError, RuntimeError, Fatal, CDSError, asyncio.TimeoutError, aiohttp.ClientError) as e:
+        if os.environ.get("SKS_DL_DEBUG"):
+            raise
+        text = e.args[0] if isinstance(e, KeyError) and e.args else e
+        sys.exit(f"sks-dl: {text or type(e).__name__}")
+
+
+def _main(argv=None):
     ap = argparse.ArgumentParser(prog="sks-dl", description="SkySqueezer: weather and climate dataset downloader")
     from . import __version__
     from .paths import share_files
@@ -241,7 +273,7 @@ def main(argv=None):
             n = min(a.sample, plan.n_requests)
             if ds.arco:  # no quota to spare, but chunks of up to 100 MB
                 n = min(n, sample.default_requests(plan))
-            elif not a.yes and input(f"This uses {n} requests of your quota (key '{key.name}'). Continue? [y/N] ").strip().lower() != "y":
+            elif not a.yes and not _confirm(f"This uses {n} requests of your quota (key '{key.name}'). Continue? [y/N] "):
                 return
             r = asyncio.run(sample.run(plan, key.secret, keys.counter(key), n=n))
             print(f"suggested connections: {r['suggested']}")
@@ -288,7 +320,10 @@ def main(argv=None):
     elif a.cmd == "pause":
         print("stopping after the current unit" if runner.stop(runner.resolve(a.job), "pause") else "not running")
     elif a.cmd == "cancel":
-        runner.stop(runner.resolve(a.job), "cancel")
+        job = runner.resolve(a.job)
+        if (now := runner.status(job)["status"]) in ("completed", "cancelled"):
+            sys.exit(f"job {job.name} is already {now}")
+        runner.stop(job, "cancel")
         print("cancelled")
     elif a.cmd == "resume":
         job = runner.resolve(a.job)
@@ -308,6 +343,8 @@ def main(argv=None):
             service._set_job_key(job, k)
             print(f"continuing with key '{k.name}'" if k.name else "this job's source needs no key")
         if a.foreground:
+            if not runner.status(job)["alive"]:
+                runner.clear_action(job)
             sys.exit(0 if runner.run_foreground(job, verbose=True) == "completed" else 1)
         print(f"resumed in the background (pid {runner.launch(job)})")
     elif a.cmd == "log":
@@ -317,11 +354,19 @@ def main(argv=None):
         from .job import JobSpec
 
         s = runner.status(runner.resolve(a.job))
+        if s["status"] != "completed":  # the parts not downloaded yet would be missing values, without a sign of it
+            sys.exit(f"job {s['id']} is not finished ({s['status']}): resume it, it exports when it is done "
+                     f"(sks-dl resume {s['id']})")
         spec = JobSpec.from_dict(s["spec"])
-        repo = store.open_repo(spec.icechunk_path)
-        if repo is None:
-            sys.exit(f"no Icechunk repository at {spec.icechunk_path}")
-        print(f"exported {store.export_zarr(repo, spec.zarr_path)} objects to {spec.zarr_path}")
+        for x in spec.stores():  # two when both the original and the regridded grid are kept
+            repo = store.open_repo(x.icechunk_path)
+            if repo is None:
+                sys.exit(f"no Icechunk repository at {x.icechunk_path}")
+            other = store.unfinished_extension(repo)
+            if other:
+                sys.exit(f"{x.icechunk_path} is being extended by job {other}, which is not finished: resume or "
+                         "delete that job first")
+            print(f"exported {store.export_zarr(repo, x.zarr_path)} objects to {x.zarr_path}")
 
 
 if __name__ == "__main__":

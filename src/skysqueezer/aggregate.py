@@ -5,7 +5,8 @@ import numpy as np
 
 def reduce_periods(arr: np.ndarray, starts: np.ndarray, stat: str) -> np.ndarray:
     """Reduce ``arr`` along axis 0 over periods beginning at ``starts`` (offsets into arr, ascending,
-    first == 0; each period runs to the next start or the end). NaNs are ignored; all-NaN -> NaN."""
+    first == 0; each period runs to the next start or the end). NaNs are ignored (except by
+    ``first``, the value at the period's first step whatever it is); all-NaN -> NaN."""
     if stat == "none":
         return arr
     if stat == "first":

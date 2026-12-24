@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ... import regrid
 from ...job import STATS
 from ...planner import PlanError, Unit, make_regridder, use_new_grid
 from ...paths import cache_dir
@@ -33,6 +34,7 @@ LEVEL_DIMS = {"pressure_level": "isobaricInhPa", "model_level": "hybrid", "heigh
 # accumulated fields (ERA5, CERRA forecasts): the default statistic is their sum; a guess until a file is read
 ACCUM = re.compile(r"precipitation|accumulated|runoff|evaporation|snowfall|radiation|_flux|sunshine|dissipation|"
                    r"_stress|snowmelt")
+DIRECTION = re.compile(r"direction(?!al)|_type$")  # not wave_spectral_directional_width
 LEVEL_ATTRS = {"isobaricInhPa": {"units": "hPa", "long_name": "pressure level", "positive": "down"}}
 
 
@@ -67,6 +69,22 @@ class _Ds:
         self.info = info
         self.meta = _Meta(level_dim, {"institution": "ECMWF / Copernicus Climate Change Service"})
         self.time_units = TIME_UNITS
+
+
+def default_stat(v: dict) -> str:
+    """Accumulations add up over a period, directions and codes can only be sampled, the rest averages."""
+    if v["step_type"] == "accum":
+        return "sum"
+    name = v.get("short_name") or v["name"]
+    codes = not regrid.averages(v["name"], {"units": v.get("units"), "GRIB_shortName": name})
+    return "first" if codes or DIRECTION.search(v.get("form_name") or "") else "mean"
+
+
+def _arc(lat0, lon0, lat1, lon1) -> np.ndarray:
+    """Distance in degrees of arc."""
+    a, b, d = np.radians(lat0), np.radians(lat1), np.radians(np.asarray(lon1) - np.asarray(lon0))
+    h = np.sin((b - a) / 2) ** 2 + np.cos(a) * np.cos(b) * np.sin(d / 2) ** 2
+    return np.degrees(2 * np.arcsin(np.sqrt(np.clip(h, 0, 1))))
 
 
 class Timeline:
@@ -191,6 +209,7 @@ class CdsOutput:
                     pi.append(int(i))
                     pj.append(int(j))
             self.point_i, self.point_j = np.array(pi), np.array(pj)
+            self._check_points()
             if g.kind == "regular":
                 self.out_lat, self.out_lon = g.lat[self.point_i], conv(g.lon[self.point_j])
             else:
@@ -216,6 +235,8 @@ class CdsOutput:
             elif len(cols) > 1 and np.any(np.diff(out_lon[cols]) <= 0):
                 self.warnings.append("the box crosses the longitude seam of the chosen convention: longitudes "
                                      "are not monotonic (switch the longitude convention to avoid this)")
+            if a.mode == "bbox" and not conv360 and len(cols) > 1 and out_lon[cols[-1]] == -180.0:
+                out_lon[cols[-1]] = 180.0  # the 180° meridian closes this box
             self.rows, self.cols = rows, cols
             self.out_lat, self.out_lon = g.lat[rows], out_lon[cols]
             if not len(rows) or not len(cols):
@@ -243,6 +264,29 @@ class CdsOutput:
         self.out_lon = conv(g.lon[r0:r1, c0:c1])
         self.shape_space = (r1 - r0, c1 - c0)
 
+    def _check_points(self):
+        """Refuse points outside a regional grid: the nearest cell would be on its border, far from the point."""
+        g = self.grid
+        if not np.any(g.lat):  # a preview before the projected grid is known
+            return
+        if g.kind == "regular":
+            i, j = self.point_i, self.point_j
+            lat, lon = g.lat[i], g.lon[j]
+            cell = max((float(np.max(np.abs(np.diff(x)) % 360.0)) for x in (g.lat, g.lon) if len(x) > 1), default=1.0)
+        else:
+            lat, lon = g.lat[self.point_i, self.point_j], g.lon[self.point_i, self.point_j]
+            ny, nx = g.lat.shape
+            i, j = np.clip(self.point_i, 0, max(0, ny - 2)), np.clip(self.point_j, 0, max(0, nx - 2))
+            cell = max(float(np.max(_arc(g.lat[i, j], g.lon[i, j], g.lat[np.minimum(i + 1, ny - 1), j],
+                                         g.lon[np.minimum(i + 1, ny - 1), j]))),
+                       float(np.max(_arc(g.lat[i, j], g.lon[i, j], g.lat[i, np.minimum(j + 1, nx - 1)],
+                                         g.lon[i, np.minimum(j + 1, nx - 1)]))))
+        far = _arc(np.array([p.lat for p in self.points]), np.array([p.lon for p in self.points]), lat, lon)
+        out = [p for p, d in zip(self.points, far) if d > 1.5 * cell]
+        if out:
+            raise PlanError("outside the dataset's domain: " + ", ".join(
+                f"{p.name or 'point'} ({p.lat:g}, {p.lon:g})" for p in out[:5]) + (" …" if len(out) > 5 else ""))
+
     def cut(self, slab: np.ndarray) -> np.ndarray:
         """Source field(s) ``(..., nj, ni)`` -> output space."""
         if self.points is not None:
@@ -268,7 +312,8 @@ class CdsOutput:
                 stats = ["none"]
             else:
                 stats = (t.stats.get(v["form_name"]) if v.get("form_name") else None) or t.stats.get(v["name"]) \
-                    or ["sum" if v["step_type"] == "accum" else "mean"]
+                    or [default_stat(v)]
+                stats = list(dict.fromkeys(stats))
                 bad = [s for s in stats if s not in STATS]
                 if bad:
                     raise PlanError(f"unknown statistic {bad} for {v['name']}")
@@ -466,6 +511,11 @@ class CdsOutput:
                           {"grid_kind": self.grid.kind, "grid_attrs": self.grid.attrs, "variables": variables,
                            "instants": instants, "bounds": bounds, "levels": self.file_levels,
                            "level_attrs": self.level_attrs})
+
+    @staticmethod
+    def forget(job_dir: Path) -> None:
+        """Drop the saved layout: the next files decide it again."""
+        (Path(job_dir) / "output.json").unlink(missing_ok=True)
 
     @classmethod
     def load(cls, plan: CdsPlan, job_dir: Path) -> "CdsOutput | None":

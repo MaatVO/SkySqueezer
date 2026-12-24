@@ -2168,7 +2168,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 def show(vals, n=name, out=out, cds=cds):
                     vals = vals or []
                     if cds:
-                        out.text = ("Default: sum for accumulations, mean otherwise" if not vals else
+                        out.text = ("Default: sum for accumulations, first value for directions and codes, mean otherwise" if not vals else
                                     "Output named after the GRIB field" + ("" if len(vals) == 1 else
                                     ", " + ", ".join(f"…_{x}" for x in vals)))
                         return
@@ -2328,7 +2328,6 @@ def build_page(be, local: bool = False, embedded: bool = False):
         t_start = res["time_start"]
         t_end = res["time_end"]
         n_steps = res["time_len"]
-        step_s = res.get("step_seconds", 3600)
         extend_msg.content = (
             f"**Existing Icechunk dataset found**: `{res['icechunk_path']}`\n\n"
             f"• **Time coverage**: `{t_start[:16]}` to `{t_end[:16]}` ({n_steps:,} steps)\n\n"
@@ -2361,11 +2360,11 @@ def build_page(be, local: bool = False, embedded: bool = False):
 
         import pandas as pd
         if f.get("extend_direction") == "forward":
-            next_start = pd.to_datetime(t_end) + pd.Timedelta(seconds=step_s)
+            next_start = pd.to_datetime(res["next_start"])
             f["start"] = next_start.strftime("%Y-%m-%d")
             f["start_hour"] = next_start.hour
         elif f.get("extend_direction") == "backward":
-            prev_end = pd.to_datetime(t_start) - pd.Timedelta(seconds=step_s)
+            prev_end = pd.to_datetime(res["prev_end"])
             f["end"] = prev_end.strftime("%Y-%m-%d")
             f["end_hour"] = prev_end.hour
 

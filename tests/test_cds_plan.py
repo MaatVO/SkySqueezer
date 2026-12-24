@@ -51,7 +51,7 @@ def test_one_month_per_request_when_asked(cds):
 
 
 def test_too_many_variables_split_the_months_not_the_variables(cds):
-    names = [v["name"] for v in catalog.describe(ERA)["variables"]][:20]
+    names = [v["name"] for v in catalog.describe(ERA)["variables"] if v["name"] not in catalog.describe(ERA)["waves"]][:20]
     p = plan(spec(variables=names))
     assert len(p.requests) == 2  # 14 880 fields a month: 8 months, then 4
     assert [len(r.inputs["month"]) for r in p.requests] == [8, 4]
@@ -200,7 +200,7 @@ def costing_calls(cds):
 def test_service_plan_learns_the_limit_and_checks_costs(cds):
     from skysqueezer import service
 
-    names = [v["name"] for v in catalog.describe(ERA)["variables"]][:20]
+    names = [v["name"] for v in catalog.describe(ERA)["variables"] if v["name"] not in catalog.describe(ERA)["waves"]][:20]
     s = spec(variables=names)
     s.download.key = "cds-test"
     r = service.plan(s.to_dict(), 8, True)

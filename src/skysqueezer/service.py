@@ -16,6 +16,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+import aiohttp
+
 from . import (__version__, catalog, chunking, keys, netstore, projection, quota, runner, sample, sources, sshconfig,
                store)
 from .gui import structure
@@ -24,6 +26,7 @@ from .job import JobSpec, resolve_names
 from .planner import Plan, PlanError, combined_summary, store_plans
 from .sources import arco
 
+NETWORK_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError)
 _DATASETS: dict[str, catalog.Dataset] = {}
 _STORE_CACHE: dict = {}
 _LOCK = threading.Lock()
@@ -348,7 +351,9 @@ def cds_plan(spec: dict, follow: bool = False) -> dict:
         limits = read_json(limits_path, {}, dict)
         p = CdsPlan(s, desc, table, limit=default_limit(s.dataset, limits))
     except (PlanError, ValueError, KeyError) as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": str(e.args[0] if isinstance(e, KeyError) and e.args else e)}
+    except NETWORK_ERRORS as e:
+        return {"ok": False, "error": f"the Climate Data Store cannot be reached: {e or type(e).__name__}"}
     ck = f"{json.dumps(s.dataset)}|{json.dumps(_without_output(s), sort_keys=True, default=str)}|{s.download.key}"
     with _CDS_CHECKED_LOCK:
         hit = _CDS_CHECKED.get(ck)
@@ -389,8 +394,8 @@ def cds_plan(spec: dict, follow: bool = False) -> dict:
             checked = True
         except AuthError as e:
             note, key_refused = f"the Climate Data Store refused the key: {e}", True
-        except CDSError as e:
-            note = f"costs not checked: {e}"
+        except (CDSError, *NETWORK_ERRORS) as e:
+            note = f"costs not checked: {e or type(e).__name__}"
     alt = None
     if s.area.mode == "points" and desc["tier"] == "grib":
         ts = f"{s.dataset}-timeseries"
@@ -507,6 +512,8 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
         plans = _part_plans(s)
     except (PlanError, ValueError, KeyError) as e:
         return {"ok": False, "error": str(e.args[0] if isinstance(e, KeyError) and e.args else e)}
+    except NETWORK_ERRORS as e:
+        return {"ok": False, "error": f"the data source cannot be reached: {e or type(e).__name__}"}
     why = store.parts_compatible(plans)
     if why:
         return {"ok": False, "error": f"these datasets cannot share one store: {why}"}
@@ -555,6 +562,8 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
         p = _plan(spec)
     except (PlanError, ValueError) as e:
         return {"ok": False, "error": str(e)}
+    except NETWORK_ERRORS as e:
+        return {"ok": False, "error": f"the data source cannot be reached: {e or type(e).__name__}"}
     rec = chunking.recommend(p)
     if follow:
         p.spec.output.chunk_layout = rec[0]

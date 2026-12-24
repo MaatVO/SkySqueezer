@@ -379,6 +379,10 @@ class Engine:
                 raise Fatal(f"cannot extend: {path} is not an Icechunk repository")
             direction = self.spec.output.extend_direction or "forward"
             self.log.info(f"extending {direction} into Icechunk repository {path}")
+            owner = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get("edh_job_id")
+            if self.spec.output.export_zarr and store.foreign_zarr(self.spec.zarr_path, owner):
+                raise Fatal(f"cannot extend: {self.spec.zarr_path} is not the Zarr copy of {path.name}, and it would be "
+                            "replaced; move it away first")
             done = store.extension_done(repo, self.job_id)  # committed with the resize: never extend twice
             if done is None:
                 plans = getattr(self, "plans", None) or self.plan
@@ -399,6 +403,11 @@ class Engine:
         self.time_offset = 0
         self.repo, self.copy_repo = (*repos, None)[:2]
 
+    def check_zarr_free(self, spec: JobSpec):
+        """Before anything is downloaded: the export must not have to replace someone else's folder."""
+        if spec.output.export_zarr and store.foreign_zarr(spec.zarr_path, self.job_id):
+            raise Fatal(f"{spec.zarr_path} exists and is not this job's; choose another output name")
+
     def _open_store(self, plan):
         """The repository of one store: created, or the one this job already writes."""
         path = plan.spec.icechunk_path
@@ -406,6 +415,7 @@ class Engine:
         if repo is None:
             if path.exists() and any(path.iterdir()):
                 raise Fatal(f"{path} exists and is not an Icechunk repository; choose another output name")
+            self.check_zarr_free(plan.spec)
             self.log.info(f"creating Icechunk repository {path}")
             repo = store.create_repo(path, plan, self.job_id)
             self.save_state(units_done=[])
@@ -713,7 +723,8 @@ class Engine:
         n_needed = len(need)
         self.log.info(f"{len(todo)} units to do, {n_needed} chunks to download "
                       f"({plan.n_requests - n_needed} already downloaded)")
-        processed = {"n": len(done), "current": None}
+        done_before = len(done)
+        processed = {"n": done_before, "current": None}
         stop_async = asyncio.Event()
         quota_ok = asyncio.Event()
         quota_ok.set()
@@ -846,16 +857,19 @@ class Engine:
         async def producer():
             max_ahead = 2
             free_path = spool if spool.exists() else spool.parent
-            for u in todo:
+            for n, u in enumerate(todo):
                 while not self.stop_event.is_set():
+                    # everything before this unit is finished: the processor waits for it, so the spool cannot shrink
+                    # (what is left in it is needed by this unit or later ones) and waiting would never end
+                    alone = processed["n"] - done_before >= n
                     ahead = u.index - (processed["current"] if processed["current"] is not None else todo[0].index)
                     spool_b = self._spool_bytes
                     free_gb = shutil.disk_usage(free_path).free / 1e9
                     out_free = shutil.disk_usage(spec.output_dir).free / 1e9
-                    if ahead <= max_ahead and spool_b < spec.download.max_spool_gb * 1e9 \
+                    if ahead <= max_ahead and (alone or spool_b < spec.download.max_spool_gb * 1e9) \
                             and free_gb > spec.download.min_free_gb and out_free > spec.download.min_free_gb:
                         break
-                    if (free_gb <= spec.download.min_free_gb or out_free <= spec.download.min_free_gb) and ahead == 0:
+                    if (free_gb <= spec.download.min_free_gb or out_free <= spec.download.min_free_gb) and alone:
                         self.errors.append(f"less than {spec.download.min_free_gb} GB free on disk")
                         self.request_stop("error")
                         break

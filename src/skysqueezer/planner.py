@@ -31,6 +31,21 @@ class PlanError(ValueError):
     pass
 
 
+def check_area(a: AreaSpec) -> None:
+    """Refuse coordinates that are not on the globe (a typo would otherwise select something else, or nothing)."""
+    if a.mode == "bbox":
+        if not (-90 <= a.south <= 90 and -90 <= a.north <= 90):
+            raise PlanError("the latitudes of the box must be between -90 and 90")
+        if a.south > a.north:
+            raise PlanError("south must be <= north")
+        if not (-360 <= a.west <= 360 and -360 <= a.east <= 360):
+            raise PlanError("the longitudes of the box must be between -360 and 360")
+    elif a.mode == "points":
+        for p in a.points:
+            if not -90 <= p.lat <= 90:
+                raise PlanError(f"point {p.name}: latitude {p.lat} out of range")
+
+
 def select_area(lat, lon, a: AreaSpec, warnings: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The rows and columns of a latitude/longitude grid inside a global or box area, in output order, and every
     column's longitude in the area's convention."""
@@ -42,22 +57,22 @@ def select_area(lat, lon, a: AreaSpec, warnings: list[str]) -> tuple[np.ndarray,
         lat_idx = np.arange(len(lat))
         lon_idx = np.argsort(out_lon_all, kind="stable")
     elif a.mode == "bbox":
-        if a.south > a.north:
-            raise PlanError("south must be <= north")
         lat_idx = np.where((lat >= a.south - eps) & (lat <= a.north + eps))[0]
         w = (a.west + 180.0) % 360.0 - 180.0 if a.west != 180 else 180.0
-        e = (a.east + 180.0) % 360.0 - 180.0 if a.east != 180 else 180.0
+        e = (a.east + 180.0) % 360.0 - 180.0 if a.east % 360.0 != 180 else 180.0
         if a.east - a.west >= 360:
-            mask = np.ones(len(lon180), bool)
-        elif w <= e:
-            mask = (lon180 >= w - eps) & (lon180 <= e + eps)
-        else:  # crosses the antimeridian
-            mask = (lon180 >= w - eps) | (lon180 <= e + eps)
+            rel, mask = None, np.ones(len(lon180), bool)
+        else:
+            rel = (lon180 - w) % 360.0  # eastwards from the west edge
+            rel = np.where(rel > 360.0 - eps, 0.0, rel)
+            mask = rel <= (a.east - a.west) % 360.0 + eps
+            if not conv360 and w < e == 180:  # the 180° meridian closes this box: 180, not -180
+                out_lon_all = np.where(mask & (lon180 < w - eps), out_lon_all + 360.0, out_lon_all)
         lon_idx = np.where(mask)[0]
-        if w <= e or conv360:
+        if rel is None or w <= e or conv360:
             key = out_lon_all[lon_idx]
         else:
-            key = (lon180[lon_idx] - w) % 360.0
+            key = rel[lon_idx]
         lon_idx = lon_idx[np.argsort(key, kind="stable")]
         if len(lon_idx) > 1 and np.any(np.diff(out_lon_all[lon_idx]) <= 0):
             warnings.append("the box crosses the longitude seam of the chosen convention: longitudes "
@@ -178,7 +193,6 @@ class Plan:
         if ds.arco:  # what the store's attributes say (``store``)
             self.provider, self.license = arco.PROVIDER, arco.LICENSE
             self.level_attrs = arco.LEVEL_ATTRS.get(ds.meta.level_dim)
-        self.warnings: list[str] = []
         self._select_vars()
         self._select_space()
         self._slices()
@@ -195,18 +209,22 @@ class Plan:
         if unknown:
             raise PlanError(f"unknown variables: {', '.join(unknown)}")
         self.vars: list[VarPlan] = []
+        self.warnings: list[str] = []
         freq = spec.time.freq
-        for name in spec.variables:
+        for name in dict.fromkeys(spec.variables):  # once each, also when a job file repeats one
             v = ds.variables[name]
             if v.kind == "unsupported":
                 raise PlanError(f"variable {name} has an unsupported layout {v.dims}")
             if v.kind == "static" or freq == "none":
                 stats = ["none"]
             else:
-                stats = spec.time.stats.get(name) or [v.default_stat()]
+                stats = list(dict.fromkeys(spec.time.stats.get(name) or [v.default_stat()]))
                 bad = [s for s in stats if s not in STATS]
                 if bad:
                     raise PlanError(f"unknown statistic {bad} for {name}")
+                if not regrid.averages(name, v.attrs) and {"mean", "sum"} & set(stats):
+                    self.warnings.append(f"{name} is a direction or a code: its mean or sum has no meaning (350° and "
+                                         "10° would give 180°); use the first value, or hourly data")
             base = spec.rename.get(name) or name  # combined jobs: a name another dataset already uses
             out_names = [base] if len(stats) == 1 else [f"{base}_{s}" for s in stats]
             level_idx = []
@@ -235,6 +253,7 @@ class Plan:
     # ------------------------------------------------------------ space
     def _select_space(self):
         a, ds = self.spec.area, self.ds
+        check_area(a)
         lat = ds.lat
         self.regrid = make_regridder(self.spec, lat, ds.lon)
         if a.mode == "points":
@@ -243,8 +262,6 @@ class Plan:
             self.points = a.points
             pi, pj = [], []
             for p in a.points:
-                if not -90 <= p.lat <= 90:
-                    raise PlanError(f"point {p.name}: latitude {p.lat} out of range")
                 pi.append(int(np.argmin(np.abs(lat - p.lat))))
                 d = np.abs(((ds.lon - p.lon) + 180.0) % 360.0 - 180.0)
                 pj.append(int(np.argmin(d)))
@@ -367,6 +384,13 @@ class Plan:
         self.labels = pd.DatetimeIndex(labv[starts])
         self.p_start = starts + i0
         self.p_end = np.r_[starts[1:], i1 - i0] + i0
+        if t.freq != "none":
+            what = {"month": "month", "year": "year", "day": "day"}.get(t.freq, f"{t.hours}-hour period")
+            if np.any((local >= start) & (local < end) & (lab < start)):
+                self.warnings.append(f"the {what} your period starts in began before {start:%Y-%m-%d %H:%M}, so it is "
+                                     f"left out: the first one stored starts at {self.labels[0]:%Y-%m-%d %H:%M}")
+            if np.any(local[i0:i1] >= end):
+                self.warnings.append(f"the last {what} is stored whole, also the part after {t.end}")
         # incomplete edge periods (dataset ends mid-period, or tz offset at the dataset start)
         if t.freq != "none" and len(starts) > 2:
             lens = self.p_end - self.p_start

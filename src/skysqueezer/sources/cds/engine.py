@@ -257,6 +257,14 @@ class CdsEngine(Engine):
         spec = self.spec
         self.output = CdsOutput.load(self.cds_plan, self.dir)
         self.repo = None
+        if self.output is not None and not self.state["units_done"]:
+            # stopped while the stores were being created (disk full, killed): nothing is in them yet, start over
+            mine = [p for p in (x.icechunk_path for x in spec.stores()) if store.job_of(p) == self.job_id]
+            if len(mine) < len(spec.stores()):
+                for p in mine:
+                    shutil.rmtree(p)
+                CdsOutput.forget(self.dir)
+                self.output = None
         if self.output is not None:
             repos = []
             for tag, x in zip(TAGS, spec.stores()):
@@ -269,6 +277,7 @@ class CdsEngine(Engine):
                 if x.icechunk_path.exists() and any(x.icechunk_path.iterdir()):
                     raise Fatal(f"{x.icechunk_path} exists and is not this job's repository; choose another output "
                                 f"name")
+                self.check_zarr_free(x)
         self.plan = self.output
 
     def _create_stores(self, out: CdsOutput):
@@ -511,8 +520,9 @@ class CdsEngine(Engine):
                 if status == "successful":
                     try:
                         res = await c.results(e["job_id"])
-                    except ResultsExpired:
-                        led.set(e, state="planned", job_id=None)
+                    except ResultsExpired as err:
+                        expired(e, err)
+                        changed = True
                         continue
                     except JobFailed as err:
                         await failed(c, e, str(err))
@@ -589,6 +599,18 @@ class CdsEngine(Engine):
                               + (": served from the CDS cache" if j.get("status") == "successful" else ""))
             return changed
 
+        def expired(e: dict, err: Exception):
+            """The result is gone: ask for it again, but not forever (a firewall or proxy that refuses the file
+            server looks the same as an expired link)."""
+            n = e.get("relinks", 0) + 1
+            if n > RELINKS:
+                led.set(e, state="planned", job_id=None, href=None, relinks=0)
+                fatal(f"request {e['index'] + 1}: the CDS gave {n} results that could not be fetched ({err}); is its "
+                      "file server blocked by a firewall or proxy?")
+                return
+            self.log.warning(f"request {e['index'] + 1}: the result expired; asking for it again")
+            led.set(e, state="planned", job_id=None, href=None, relinks=n)
+
         async def download(c: CDSClient, e: dict):
             try:
                 dest = self._file_for(e)
@@ -598,9 +620,8 @@ class CdsEngine(Engine):
                 led.set(e, state="downloaded", file=str(dest), downloaded_at=now_iso(), relinks=0)
                 self.log.info(f"request {e['index'] + 1}: downloaded {human_bytes(n)}")
                 await loop.run_in_executor(None, check_ready)
-            except ResultsExpired:
-                self.log.warning(f"request {e['index'] + 1}: the result expired; asking for it again")
-                led.set(e, state="planned", job_id=None, href=None)
+            except ResultsExpired as err:
+                expired(e, err)
             except CDSError as err:
                 n = e.get("dl_failures", 0) + 1
                 if n >= DOWNLOAD_ATTEMPTS and e.get("relinks", 0) >= RELINKS:
@@ -616,6 +637,10 @@ class CdsEngine(Engine):
                     led.set(e, dl_failures=n)
                     self.log.warning(f"request {e['index'] + 1}: download failed ({err}); trying again")
                     await asyncio.sleep(RETRY_WAIT)
+            except Exception as err:  # noqa: BLE001 - this computer's fault (disk full, unwritable): not retried
+                self.log.exception(f"request {e['index'] + 1}: cannot save the result: {err}")
+                fatal(f"request {e['index'] + 1}: cannot save the result: {type(err).__name__}: {err} (it stays on "
+                      "the CDS for some days: resume the job once this is solved)")
             finally:
                 q["downloading"].discard(e["index"])
                 wake.set()
@@ -758,6 +783,11 @@ class CdsEngine(Engine):
             raise Fatal("the first result file holds no GRIB fields")
         g = grib.grid(files[0], msgs[0])
         variables = CdsOutput.describe_variables(msgs, self.cds_plan)
+        wanted = self.cds_plan.variables
+        if len(variables) < len(wanted):
+            lost = [v for v in wanted if v not in {x.get("form_name") for x in variables}]
+            raise Fatal(f"the CDS delivered {len(variables)} of the {len(wanted)} selected variables in the first "
+                        f"result (missing: {', '.join(lost)}): start the period later or leave them out")
         unmatched = [v for v in self.cds_plan.variables if v not in {x.get("form_name") for x in variables}]
         if unmatched and any(self.spec.time.stats.get(v) for v in unmatched):
             self.log.warning(f"could not tell which GRIB field is {', '.join(unmatched)}: their statistics use "
@@ -787,6 +817,13 @@ class CdsEngine(Engine):
                 i = tidx.get(pd.Timestamp(m.valid))
                 if i is None:  # outside the job's period (a month asked for whole): not stored
                     continue
+                if m.param not in level_kind:
+                    raise Fatal(f"the CDS delivered {m.cf_name or m.short_name} ({m.name}) for {m.valid} but not in the "
+                                "first result, which the store was made from: make a separate job for it")
+                if not grib.on_grid(m, out.grid):
+                    raise Fatal(f"the CDS delivered {m.cf_name or m.short_name} on another grid ({m.nj} x {m.ni} "
+                                f"points) than the store's ({out.grid.shape[0]} x {out.grid.shape[1]}): make a "
+                                "separate job for it, or choose a grid spacing for the whole job")
                 key = (m.param, float(m.level) if level_kind.get(m.param) else None)
                 got = groups.setdefault(key, {})
                 if i in got:

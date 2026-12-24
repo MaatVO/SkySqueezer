@@ -19,6 +19,7 @@ import pandas as pd
 from .codecs import ChunkDecoder, chunk_key
 from .http import EDHClient
 from .paths import cache_dir, env
+from .regrid import averages
 from .sources import ARCO, arco
 from .util import read_json, write_json_atomic
 
@@ -151,8 +152,9 @@ class Variable:
         return ChunkDecoder(self.meta)
 
     def default_stat(self) -> str:
-        """Accumulated fields (precipitation, radiation, ...) add up over a period; others average."""
-        return "sum" if self.step_type == "accum" else "mean"
+        """Accumulated fields (precipitation, radiation, ...) add up over a period; directions and codes (wind
+        direction, soil type) can only be sampled; others average."""
+        return "sum" if self.step_type == "accum" else "mean" if averages(self.name, self.attrs) else "first"
 
 
 @dataclass

@@ -30,8 +30,8 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from ...job import JobSpec
-from ...planner import PlanError, make_regridder
+from ...job import FREQS, STATS, JobSpec
+from ...planner import PlanError, check_area, make_regridder
 from .client import canonical, request_hash
 
 DEFAULT_LIMIT = 60_000.0  # until costing tells the dataset's own
@@ -41,6 +41,7 @@ KNOWN_LIMITS = {"reanalysis-era5-single-levels": 121_000.0, "reanalysis-era5-pre
 # option values whose fields share variable, level and time with another value's: one store cannot hold them
 MULTI_OK = {"leadtime_hour"}  # several lead times give different validity times
 ENSEMBLE = re.compile(r"ensemble_member|members$")
+WAVE_STEP = 0.5  # spacing of ERA5's ocean wave fields in degrees (the atmosphere: 0.25)
 MAX_VAR_GROUPS = 16  # variable splits tried when packing
 BYTES_PER_POINT = 2  # GRIB, 16-bit simple packing (as delivered by CDS for ERA5 and CERRA)
 FIELD_OVERHEAD = 200  # GRIB headers per field
@@ -60,6 +61,23 @@ def grid_step(desc: dict) -> list | None:
     if desc.get("tier") != "grib" and min(float(step[0]), float(step[-1])) < MIN_GRID_STEP:
         return None
     return [float(step[0]), float(step[-1])]
+
+
+def _lon_span(lons: list[float]) -> tuple[float, float]:
+    """The shortest west … east range holding every longitude (east may pass 180): points on both sides of the
+    180° meridian must not ask for the whole latitude band."""
+    x = sorted({_lon180(v) for v in lons})
+    gaps = [(b - a, i) for i, (a, b) in enumerate(zip(x, [*x[1:], x[0] + 360.0]))]
+    _, i = max(gaps)
+    return (x[0], x[-1]) if i == len(x) - 1 else (x[i + 1], x[i] + 360.0)
+
+
+def _in_range(box: tuple, cell: float) -> tuple:
+    """A box around points, as the CDS takes it: east may pass 180, west may not go below -180."""
+    n, w, s, e = box
+    if e - w >= 360.0 - cell:
+        return (n, -180.0, s, 180.0 - cell)
+    return (n, w + 360.0, s, e + 360.0) if w < -180.0 else box
 
 
 def input_format(desc: dict) -> str:
@@ -160,6 +178,7 @@ class CdsPlan:
         if d.get("unsupported"):
             raise PlanError(f"{s.dataset} needs fields this app cannot fill yet: {', '.join(d['unsupported'])}")
         self._variables()
+        self._waves()
         self._options()
         self._space()
         self.instants = self._instants()
@@ -176,6 +195,13 @@ class CdsPlan:
         if unknown:
             raise PlanError(f"unknown variables for {s.dataset}: {', '.join(unknown)}")
         self.variables = sorted(set(s.variables))
+        if s.time.freq not in FREQS:
+            raise PlanError(f"unknown time step {s.time.freq}")
+        if s.time.freq == "hours" and s.time.hours < 1:
+            raise PlanError("hours must be >= 1")
+        bad = {x for v in s.time.stats.values() for x in v} - set(STATS)
+        if bad and s.time.freq != "none":
+            raise PlanError(f"unknown statistic {', '.join(sorted(map(str, bad)))}; choose from {', '.join(STATS)}")
         self.level_field = (d.get("levels") or {}).get("field")
         self.levels: list[str] = []
         if self.level_field:
@@ -185,6 +211,21 @@ class CdsPlan:
             if missing:
                 raise PlanError(f"levels {missing} not available; available: {avail}")
             self.levels = sorted(set(wanted), key=lambda x: float(x) if x.replace(".", "", 1).isdigit() else 0)
+
+    def _waves(self):
+        """ERA5's ocean waves come on a coarser grid than its atmosphere, in the same file: one store holds one
+        grid, so they are not mixed unless the CDS puts everything on one (``cds.grid``)."""
+        known = set(self.desc.get("waves") or [])
+        waves = [v for v in self.variables if v in known]
+        if not waves or self.spec.cds.grid:
+            return
+        if len(waves) < len(self.variables):
+            other = next(v for v in self.variables if v not in known)
+            raise PlanError(f"ocean wave variables ({waves[0]}{' …' if len(waves) > 1 else ''}) come on a coarser "
+                            f"grid ({WAVE_STEP:g}°) than the others ({other} …), and one store holds one grid: make "
+                            "one job for the waves and one for the rest, or choose a grid spacing for all of them")
+        if self.desc.get("area"):
+            self.desc = {**self.desc, "area": {**self.desc["area"], "step": [WAVE_STEP, WAVE_STEP]}}
 
     def _options(self):
         """Dataset options: the job's choices, else the form default, else the only value. A required option
@@ -248,6 +289,7 @@ class CdsPlan:
 
     def _space(self):
         a, d = self.spec.area, self.desc
+        check_area(a)
         if self.spec.regrid.save != "original":
             from ...projection import rectangular
             from .output import dataset_projection
@@ -266,13 +308,12 @@ class CdsPlan:
         if a.mode == "points":
             if not a.points:
                 raise PlanError("add at least one point")
-            lats, lons = [p.lat for p in a.points], [_lon180(p.lon) for p in a.points]
+            lats = [p.lat for p in a.points]
+            west, east = _lon_span([p.lon for p in a.points])
             known = grid or grid_step(d)
             pad = max(float(x) for x in known) if known else (0.25 if d.get("tier") == "grib" else UNKNOWN_GRID_PAD)
-            box = (max(lats) + pad, min(lons) - pad, min(lats) - pad, max(lons) + pad)
+            box = (min(90.0, max(lats) + pad), west - pad, max(-90.0, min(lats) - pad), east + pad)
         elif a.mode == "bbox":
-            if a.south > a.north:
-                raise PlanError("south must be <= north")
             west, east = a.west, a.east
             if east < west:  # crosses the antimeridian: CDS accepts east beyond 180
                 east += 360
@@ -293,6 +334,8 @@ class CdsPlan:
         if box is not None and d.get("area") is not None:
             # on the grid, as the CDS does: inward for a box (only the points inside it), outward around points
             sy, sx = (float(grid[0]), float(grid[-1])) if grid else (native[0] or 0, native[1] or 0)
+            if a.mode == "points":
+                box = _in_range(box, sx or pad)
             if sy and sx:
                 inward = a.mode == "bbox"
                 lo, hi = (math.ceil, math.floor) if inward else (math.floor, math.ceil)

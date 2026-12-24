@@ -182,6 +182,9 @@ def status(job_dir: Path) -> dict:
     meta = read_json(job_dir / "job.json", {}, dict)
     st = read_json(job_dir / "state.json", {}, dict)
     s = dict(st)
+    s.setdefault("status", "interrupted")  # state.json lost or damaged: the job can be resumed
+    if not isinstance(s.get("units_done"), list):
+        s["units_done"] = []
     s["id"] = job_dir.name
     s["dir"] = str(job_dir)
     s["created"] = meta.get("created")
@@ -231,6 +234,13 @@ def launch(job_dir: Path) -> int:
         return _launch(job_dir)
 
 
+def clear_action(job_dir: Path) -> None:
+    """Forget the last pause or cancel, which would stop the job again as soon as it resumes."""
+    ctl = read_json(Path(job_dir) / "control.json", {}, dict)
+    if ctl.pop("action", None) is not None:
+        write_json_atomic(Path(job_dir) / "control.json", ctl)
+
+
 def _launch(job_dir: Path) -> int:
     st = status(job_dir)
     if st.get("status") == "unreadable":
@@ -239,9 +249,7 @@ def _launch(job_dir: Path) -> int:
         raise RuntimeError(f"job {job_dir.name} is already running (pid {st['pid']})")
     if st.get("status") == "completed":
         raise RuntimeError(f"job {job_dir.name} is already completed")
-    ctl = read_json(job_dir / "control.json", {}, dict)
-    ctl.pop("action", None)
-    write_json_atomic(job_dir / "control.json", ctl)
+    clear_action(job_dir)
     out = open_nofollow(job_dir / "worker.out")
     env = dict(os.environ)
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # the worker unpacks its own copy; it outlives the parent
@@ -410,7 +418,14 @@ def delete(job_dir: Path, outputs: bool = False) -> None:
     spec = JobSpec.from_dict(st["spec"]) if st.get("spec") else None
     if spec:  # temporary chunks live outside the job folder
         spec.remove_spool(job_dir.name, job_dir)
-    if outputs and spec:
+    extends = bool(spec) and spec.output.target_mode == "extend"
+    if extends:  # the store is another job's: only what this one left half done is taken back
+        from . import store
+
+        repo = store.open_repo(spec.icechunk_path) if spec.icechunk_path.is_dir() else None
+        if repo is not None and owned_store(spec.icechunk_path, job_dir.name, job_dir):
+            store.undo_extension(repo, job_dir.name)
+    if outputs and spec and not extends:
         for p in (p for s in spec.stores() for p in (s.icechunk_path, s.zarr_path)):
             if p.exists() and owned_store(p, job_dir.name, job_dir):
                 shutil.rmtree(p)

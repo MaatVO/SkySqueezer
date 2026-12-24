@@ -5,6 +5,9 @@ another (``sks-dl run job.json``). It never contains the API key itself, only th
 """
 
 import shutil
+import math
+import types
+import typing
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -47,9 +50,42 @@ COMPRESSORS = {
 }
 
 
+def _value(name: str, hint, v):
+    """``v`` as the type a field declares (a hand-written job file may hold ``"47"`` for 47); ValueError when it
+    cannot be: found here, it is a clear message rather than a crash hours into the job."""
+    kinds = typing.get_args(hint) if isinstance(hint, types.UnionType) else (hint,)
+    if v is None:
+        if type(None) in kinds:
+            return None
+        raise ValueError(f"{name} has no value")
+    kind = next(k for k in kinds if k is not type(None))
+    kind = typing.get_origin(kind) or kind
+    try:
+        if kind in (int, float) and not isinstance(v, bool):
+            x = float(v)
+            if not math.isfinite(x) or (kind is int and x != int(x)):
+                raise ValueError
+            return int(x) if kind is int else v if isinstance(v, (int, float)) else x
+        if kind is bool and v in (0, 1):
+            return bool(v)
+        if kind is str and isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            return str(v)
+        if kind in (list, dict) and isinstance(v, (tuple, list) if kind is list else dict):
+            return kind(v)
+        if kind not in (int, float, bool, str, list, dict):
+            return v
+    except (TypeError, ValueError, OverflowError):
+        pass
+    what = {int: "a whole number", float: "a number", bool: "true or false", str: "text", list: "a list",
+            dict: "an object"}[kind]
+    raise ValueError(f"{name} must be {what}, not {v!r}")
+
+
 def _make(cls, d: dict | None, **over):
-    known = {f.name for f in fields(cls)}
-    return cls(**{k: v for k, v in (d or {}).items() if k in known and k not in over}, **over)
+    if d is not None and not isinstance(d, dict):
+        raise ValueError(f"not a valid job file: {cls.__name__} must be an object, not {d!r}")
+    hints = {f.name: f.type for f in fields(cls)}
+    return cls(**{k: _value(k, hints[k], v) for k, v in (d or {}).items() if k in hints and k not in over}, **over)
 
 
 @dataclass

@@ -243,10 +243,11 @@ def add_key(name: str, secret: str, quota: int | None = DEFAULT_QUOTA, make_defa
 def remove_key(name: str) -> None:
     d = _load()
     entry = d["keys"].pop(name, None)
-    if entry is not None:
-        provider = _provider_of(entry)
-        if _get_default(d, provider) == name:
-            _set_default(d, provider, next((n for n, v in d["keys"].items() if _provider_of(v) == provider), None))
+    if entry is None:
+        raise KeyError(f"no saved API key is called {name!r}")
+    provider = _provider_of(entry)
+    if _get_default(d, provider) == name:
+        _set_default(d, provider, next((n for n, v in d["keys"].items() if _provider_of(v) == provider), None))
     _save(d)
 
 
