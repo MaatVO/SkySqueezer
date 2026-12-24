@@ -16,6 +16,7 @@ import getpass
 import os
 import random
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -45,6 +46,9 @@ def _free_port() -> int:
 
 
 def connect(host: str, cmd: str = "sks-dl", tries: int = 5) -> int:
+    if not shutil.which("ssh"):
+        print("ssh was not found on this computer: install the OpenSSH client first")
+        return 1
     token = os.urandom(18).hex()
     for _ in range(tries):
         lport, rport = _free_port(), random.randint(20000, 60999)

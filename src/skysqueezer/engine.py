@@ -607,6 +607,27 @@ class Engine:
             out.update(files if rel == "." else (f"{rel}/{f}" for f in files))
         return out
 
+    @staticmethod
+    def _check_absent(c, p: Path) -> None:
+        """A chunk the source does not have (all missing values) leaves a ``.miss`` file. Without it the chunk was
+        downloaded and has disappeared since: an error, never missing values."""
+        if not p.with_suffix(p.suffix + ".miss").exists():
+            raise RuntimeError(f"downloaded chunk {p.name} of {c[0]} has disappeared from the temporary folder "
+                               f"{p.parent}: was it cleaned up, or its disk disconnected? Resume the job to download "
+                               "it again")
+
+    def _guard(self, task: asyncio.Task, what: str) -> asyncio.Task:
+        """Stop the job with an error when one of its background tasks dies, instead of waiting for it forever."""
+        def ended(t):
+            err = None if t.cancelled() else t.exception()
+            if err is not None:
+                self.log.error(f"{what} failed: {type(err).__name__}: {err}")
+                self.errors.append(f"{what}: {type(err).__name__}: {err}")
+                self.request_stop("error")
+
+        task.add_done_callback(ended)
+        return task
+
     def load_chunk(self, c, vp: VarPlan) -> np.ndarray:
         p = self.chunk_path(c)
         dec = vp.var.decoder()
@@ -618,6 +639,7 @@ class Engine:
                 raise RuntimeError(f"downloaded chunk {p.name} of {c[0]} is corrupt ({e}); it was discarded, "
                                    f"resume the job to download it again") from e
         else:
+            self._check_absent(c, p)
             a = dec.empty()
         if vp.var.kind == "level":
             a = a.reshape(a.shape[0], a.shape[2], a.shape[3])
@@ -631,6 +653,7 @@ class Engine:
         uniq, at = np.unique(rows, return_inverse=True)
         shape, p = (1, len(uniq), vp.cx), self.chunk_path(c)
         if not p.exists():
+            self._check_absent(c, p)
             return np.full(shape, dec.fill, dtype=dec.dtype), at
         runs = np.split(uniq, np.where(np.diff(uniq) > 1)[0] + 1)
         try:
@@ -856,7 +879,6 @@ class Engine:
         # ---------- producer with backpressure
         async def producer():
             max_ahead = 2
-            free_path = spool if spool.exists() else spool.parent
             for n, u in enumerate(todo):
                 while not self.stop_event.is_set():
                     # everything before this unit is finished: the processor waits for it, so the spool cannot shrink
@@ -864,7 +886,10 @@ class Engine:
                     alone = processed["n"] - done_before >= n
                     ahead = u.index - (processed["current"] if processed["current"] is not None else todo[0].index)
                     spool_b = self._spool_bytes
-                    free_gb = shutil.disk_usage(free_path).free / 1e9
+                    if not spool.is_dir():
+                        raise RuntimeError(f"the temporary folder {spool} has disappeared: was it cleaned up, or its "
+                                           "disk disconnected? Resume the job to download what is missing again")
+                    free_gb = shutil.disk_usage(spool).free / 1e9
                     out_free = shutil.disk_usage(spec.output_dir).free / 1e9
                     if ahead <= max_ahead and (alone or spool_b < spec.download.max_spool_gb * 1e9) \
                             and free_gb > spec.download.min_free_gb and out_free > spec.download.min_free_gb:
@@ -950,10 +975,10 @@ class Engine:
         client = EDHClient(self.key.secret, counter=self.counter, connections=MAX_CONNECTIONS)
         client.on_retry = self.log.warning
         async with client:
-            workers = [asyncio.create_task(worker(client)) for _ in range(MAX_CONNECTIONS)]
-            mon = asyncio.create_task(monitor())
-            ws = asyncio.create_task(watch_stop())
-            prod = asyncio.create_task(producer())
+            workers = [self._guard(asyncio.create_task(worker(client)), "download") for _ in range(MAX_CONNECTIONS)]
+            mon = self._guard(asyncio.create_task(monitor()), "progress")
+            ws = self._guard(asyncio.create_task(watch_stop()), "job control")
+            prod = self._guard(asyncio.create_task(producer()), "download queue")
             await stop_async.wait()  # processor finished (all done, stop or error)
             prod.cancel()
             while not work_q.empty():

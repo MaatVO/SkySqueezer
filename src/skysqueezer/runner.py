@@ -418,6 +418,13 @@ def delete(job_dir: Path, outputs: bool = False) -> None:
     spec = JobSpec.from_dict(st["spec"]) if st.get("spec") else None
     if spec:  # temporary chunks live outside the job folder
         spec.remove_spool(job_dir.name, job_dir)
+    if spec and spec.source == "cds" and st.get("status") != "completed":
+        from .sources.cds.engine import dismiss_waiting
+
+        try:  # requests of a paused job are still in the CDS queue
+            dismiss_waiting(job_dir)
+        except Exception:  # noqa: BLE001 - no network or key: the job must be deletable all the same
+            pass
     extends = bool(spec) and spec.output.target_mode == "extend"
     if extends:  # the store is another job's: only what this one left half done is taken back
         from . import store

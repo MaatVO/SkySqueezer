@@ -28,6 +28,7 @@ import math
 import re
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 from ...job import FREQS, STATS, JobSpec
@@ -108,8 +109,17 @@ def _num(x: float):
 
 
 def _level_str(v) -> str:
-    f = float(v)
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
     return str(int(f)) if f.is_integer() else str(v)
+
+
+def level_number(v) -> float | None:
+    """The number of a form's level: ``850`` and ``15_m`` (heights above the ground) alike; None when it has none."""
+    m = re.match(r"\s*(-?\d+(?:\.\d+)?)", str(v))
+    return float(m.group(1)) if m else None
 
 
 @dataclass
@@ -206,11 +216,15 @@ class CdsPlan:
         self.levels: list[str] = []
         if self.level_field:
             avail = d["levels"]["values"]
-            wanted = [_level_str(l) for l in s.levels] if s.levels else list(avail)
+            by_number = {level_number(x): x for x in avail}  # a job file may say 15 where the form says 15_m
+            wanted = [x if x in avail else by_number.get(level_number(x), x)
+                      for x in map(_level_str, s.levels)] if s.levels else list(avail)
             missing = [l for l in wanted if l not in avail]
             if missing:
                 raise PlanError(f"levels {missing} not available; available: {avail}")
-            self.levels = sorted(set(wanted), key=lambda x: float(x) if x.replace(".", "", 1).isdigit() else 0)
+            self.levels = sorted(set(wanted), key=lambda x: level_number(x) or 0)
+            if d.get("tier") == "grib" and any(level_number(x) is None for x in self.levels):
+                raise PlanError(f"levels without a number cannot be stored: {self.levels}")
 
     def _waves(self):
         """ERA5's ocean waves come on a coarser grid than its atmosphere, in the same file: one store holds one
@@ -371,12 +385,42 @@ class CdsPlan:
             self.points = next((p for k, p in NATIVE_POINTS.items() if self.dataset.startswith(k)), None)
 
     # ------------------------------------------------------------ time
+    def _lead_hours(self) -> list[int]:
+        """The lead times (hours) of a forecast job, else nothing."""
+        v = self.options.get("leadtime_hour") if self.desc["time"]["kind"] == "ymd" else None
+        v = v if isinstance(v, list) else [v] if v else []
+        if not all(str(x).isdigit() for x in v):
+            raise PlanError(f"lead times must be hours, not {v}")
+        return sorted({int(x) for x in v})
+
+    def _forecast_times(self, inits: pd.DatetimeIndex) -> tuple[pd.DatetimeIndex, pd.DatetimeIndex]:
+        """The validity times that forecasts started at ``inits`` give (start + lead time), sorted, and the start of
+        each. Long lead times exist for some starts only (CERRA: 00 and 12 UTC), as the constraints tell."""
+        from .catalog import allowed
+
+        base = {**self.options, "variable": self.variables}
+        ok = {}
+        for h in sorted({f"{x:%H:%M}" for x in inits}):
+            have = allowed(self.table, {**base, "time": [h]}).get("leadtime_hour") if self.table else None
+            ok[h] = {int(x) for x in have if str(x).isdigit()} if have is not None else set(self.leads)
+        pairs = sorted((t + pd.Timedelta(hours=n), t) for t in inits for n in self.leads if n in ok[f"{t:%H:%M}"])
+        if not pairs:
+            raise PlanError(f"no forecast has the lead times {self.leads}")
+        return pd.DatetimeIndex([a for a, _ in pairs]), pd.DatetimeIndex([b for _, b in pairs])
+
     def _instants(self) -> pd.DatetimeIndex | None:
         """Every UTC instant the job needs (None for datasets without a time selection)."""
         t, d = self.spec.time, self.desc
         kind = d["time"]["kind"]
+        self.leads: list[int] = []
+        self.inits = None  # the times asked for: a forecast's start times, else the instants themselves
         if kind in ("none", "date"):
             return None
+        if kind == "ym" and any("by_hour_of_day" in str(x) for v in self.options.values()
+                                for x in (v if isinstance(v, list) else [v])):
+            raise PlanError("averages by hour of day hold 24 values per month, and a store holds one value per time: "
+                            "choose the monthly averages")
+        self.leads = self._lead_hours()
         if not (0 <= t.start_hour <= 23 and 0 <= t.end_hour <= 23):
             raise PlanError("the hours must be between 0 and 23")
         off = pd.Timedelta(hours=t.tz_offset)
@@ -392,10 +436,20 @@ class CdsPlan:
             raise PlanError("start must be before end")
         if kind == "ymd":  # every step of the dataset whose local time is in the period
             times = d["time"]["times"] or ["00:00"]
-            days = pd.date_range((start - off).floor("D"), (end - off).ceil("D"), freq="D")
+            back = pd.Timedelta(hours=max(self.leads, default=0))  # forecasts started before the period reach into it
+            days = pd.date_range((start - off - back).floor("D"), (end - off).ceil("D"), freq="D")
             inst = pd.DatetimeIndex([day + pd.Timedelta(hours=int(h[:2]), minutes=int(h[3:5]))
                                      for day in days for h in times])
-            inst = inst[(inst + off >= start) & (inst + off < end)]
+            init = inst
+            if self.leads:
+                inst, init = self._forecast_times(inst)
+            keep = np.asarray((inst + off >= start) & (inst + off < end))
+            inst, init = inst[keep], init[keep]
+            if inst.has_duplicates:
+                raise PlanError(f"the lead times {', '.join(map(str, self.leads))} h of successive forecasts give the same "
+                                "times twice, and a store holds one value per time: choose fewer (forecasts started every "
+                                "3 hours: 1, 2, 3)")
+            start_of = dict(zip(inst, init))
         elif kind == "ym":  # monthly products: the months the period touches
             inst = pd.date_range(start.to_period("M").to_timestamp(), end, freq="MS", inclusive="left")
         else:  # yearly products
@@ -429,15 +483,16 @@ class CdsPlan:
             self.warnings.append(f"the period was clipped to the available data ({str(cov0)[:10]} .. {str(cov1)[:10]})")
         if not len(inst):
             raise PlanError("no data in the selected period")
+        self.inits = pd.DatetimeIndex(sorted({start_of[x] for x in inst})) if self.leads else inst
         years = set(d["time"].get("years") or [])
-        if years and not {str(y) for y in inst.year} <= years:
-            missing = sorted({str(y) for y in inst.year} - years)
+        if years and not {str(y) for y in self.inits.year} <= years:
+            missing = sorted({str(y) for y in self.inits.year} - years)
             raise PlanError(f"years {missing[:5]} are not available for this dataset")
         return inst
 
     def _blocks(self) -> list[_Block]:
         kind = self.desc["time"]["kind"]
-        inst = self.instants
+        inst = self.inits
         if kind == "ymd":
             out = []
             for (y, m), g in pd.Series(inst, index=inst).groupby([inst.year, inst.month]):
@@ -576,7 +631,8 @@ class CdsPlan:
                             req["day"] = b.days
                         if b.times:
                             req["time"] = b.times
-                        out.append(self._make(req, vars_, levs, str(b.start), str(b.end), b.n() * per_vl))
+                        first, last = (pd.Timedelta(hours=f(self.leads, default=0)) for f in (min, max))
+                        out.append(self._make(req, vars_, levs, str(b.start + first), str(b.end + last), b.n() * per_vl))
         return out
 
     def _rounded(self, blocks: list[_Block]) -> list[_Block] | None:

@@ -148,6 +148,15 @@ class OutputSpec:
     target_store: str | None = None  # path to existing .icechunk (or companion .zarr)
     extend_direction: str = "forward"  # "forward" (after) or "backward" (before)
 
+    def check(self) -> None:
+        """ValueError unless the name is a plain file name and there is a directory (nothing on disk is looked at)."""
+        name = self.name
+        if (not name.strip() or name != name.strip() or name in (".", "..") or "/" in name or "\\" in name
+                or "\0" in name):
+            raise ValueError("the output name must be a plain file name (no slashes, not empty)")
+        if not self.directory.strip():
+            raise ValueError("choose an output directory")
+
 
 @dataclass
 class RegridSpec:

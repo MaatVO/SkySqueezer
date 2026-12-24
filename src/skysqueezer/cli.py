@@ -14,6 +14,13 @@ def _p(obj):
     print(json.dumps(obj, indent=2, default=str))
 
 
+def _port(text: str) -> int:
+    n = int(text)
+    if not 0 <= n <= 65535:
+        raise argparse.ArgumentTypeError("a port is a number from 0 to 65535")
+    return n
+
+
 def _confirm(question: str) -> bool:
     try:
         return input(question).strip().lower() == "y"
@@ -64,11 +71,11 @@ def _main(argv=None):
     sub.add_parser("update", help="check for a newer release and install it (packaged executable only)")
     x = sub.add_parser("app", help="on your computer: connect to a server over SSH and use it from here "
                                    "(the default when run without a command)")
-    x.add_argument("--port", type=int, default=0); x.add_argument("--no-browser", action="store_true")
+    x.add_argument("--port", type=_port, default=0); x.add_argument("--no-browser", action="store_true")
 
     s = sub.add_parser("serve", help="start the web UI (opens the browser; over SSH see `connect`)")
     s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--port", type=_port, default=8765)
     s.add_argument("--no-token", action="store_true", help="disable the access token (not recommended)")
     s.add_argument("--no-browser", action="store_true", help="do not open a browser (when run on your own computer)")
     s.add_argument("--stdio", action="store_true", help=argparse.SUPPRESS)  # used by the launcher

@@ -26,7 +26,7 @@ from ...planner import PlanError, Unit, make_regridder, use_new_grid
 from ...paths import cache_dir
 from ...util import read_json, write_json_atomic
 from .grib import Grid, Message, match_variables
-from .planner import NATIVE_POINTS, CdsPlan, grid_step
+from .planner import NATIVE_POINTS, CdsPlan, grid_step, level_number
 
 TIME_UNITS = "hours since 1900-01-01 00:00:00"
 LEVEL_DIMS = {"pressure_level": "isobaricInhPa", "model_level": "hybrid", "height_level": "heightAboveGround",
@@ -301,7 +301,8 @@ class CdsOutput:
         self.has_levels = any(v["kind"] == "level" for v in variables)
         if self.has_levels:
             src = self.cds.levels if self.file_levels is None else self.file_levels
-            self.level_values = [float(x) if not float(x).is_integer() else int(float(x)) for x in src]
+            nums = [level_number(x) for x in src]
+            self.level_values = [int(x) if x.is_integer() else x for x in nums]
             self.level_dim = next(v["level_type"] for v in variables if v["kind"] == "level") or "level"
         else:
             self.level_values = []

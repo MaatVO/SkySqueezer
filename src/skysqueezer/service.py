@@ -628,11 +628,10 @@ def job_start(spec: dict) -> dict:
             if why:
                 raise ValueError(f"these datasets cannot share one store: {why}")
     name = s.output.name
-    if (not name.strip() or name != name.strip() or name in (".", "..") or "/" in name or "\\" in name
-            or "\0" in name):
-        raise ValueError("the output name must be a plain file name (no slashes, not empty)")
-    if not s.output.directory.strip():
-        raise ValueError("choose an output directory")
+    s.output.check()
+    out = Path(s.output.directory).expanduser()
+    if (file := next((p for p in (out, *out.parents) if p.exists() and not p.is_dir()), None)) is not None:
+        raise ValueError(f"{s.output.directory} cannot be the output directory: {file} is a file")
     for path in filter(None, (s.output.directory, s.output.target_store, s.download.spool_dir)):
         gone = netstore.not_connected(path)
         if gone:

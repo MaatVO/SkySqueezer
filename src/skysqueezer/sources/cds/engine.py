@@ -148,12 +148,27 @@ class Ledger:
         return out
 
 
+async def find_submission(c: CDSClient, dataset: str, inputs: dict, known: set, jobs: list) -> str | None:
+    """The CDS job of a request whose submission was cut short before the ledger was written."""
+    for j in jobs:
+        if j.get("processID") != dataset or j["jobID"] in known:
+            continue
+        try:
+            full = await c.job(j["jobID"], request=True)
+        except CDSError:
+            continue
+        ids = ((full.get("metadata") or {}).get("request") or {}).get("ids") or {}
+        if canonical(ids) == inputs:
+            return j["jobID"]
+    return None
+
+
 def dismiss_waiting(job_dir: Path) -> int:
     """Remove from the CDS the requests a stopped job left waiting there (a cancel when no worker runs: a paused or
     crashed job keeps its place in the queue, a cancelled one must not). Returns how many were dismissed."""
     job_dir = Path(job_dir)
     led = Ledger(job_dir / "requests.json")
-    waiting = [e for e in led.entries if e["state"] == "queued" and e.get("job_id")]
+    waiting = [e for e in led.entries if e["state"] == "submitting" or e["state"] == "queued" and e.get("job_id")]
     if not waiting:
         return 0
     st = read_json(job_dir / "state.json", {}, dict)
@@ -162,9 +177,15 @@ def dismiss_waiting(job_dir: Path) -> int:
 
     async def go():
         async with CDSClient(key.secret, retries=2) as c:
+            jobs = await c.jobs(limit=100, max_pages=2) if any(e["state"] == "submitting" for e in waiting) else []
+            known = {e["job_id"] for e in led.entries if e.get("job_id")}
             for e in waiting:
                 try:
-                    await c.delete(e["job_id"])
+                    job = e.get("job_id") if e["state"] == "queued" else \
+                        await find_submission(c, led.dataset, e["inputs"], known, jobs)
+                    if job:
+                        known.add(job)
+                        await c.delete(job)
                 except CDSError:
                     pass  # already finished or gone: nothing left to remove
                 led.set(e, state="planned", job_id=None, status=None)
@@ -480,18 +501,7 @@ class CdsEngine(Engine):
             jobs = await c.jobs(limit=100, max_pages=2)
             known = {e["job_id"] for e in led.entries if e.get("job_id")}
             for e in pending:
-                found = None
-                for j in jobs:
-                    if j.get("processID") != led.dataset or j["jobID"] in known:
-                        continue
-                    try:
-                        full = await c.job(j["jobID"], request=True)
-                    except CDSError:
-                        continue
-                    ids = ((full.get("metadata") or {}).get("request") or {}).get("ids") or {}
-                    if canonical(ids) == e["inputs"]:
-                        found = j["jobID"]
-                        break
+                found = await find_submission(c, led.dataset, e["inputs"], known, jobs)
                 if found:
                     known.add(found)
                     led.set(e, state="queued", job_id=found)
@@ -515,6 +525,8 @@ class CdsEngine(Engine):
                     continue
                 status = j.get("status")
                 if status != e.get("status"):
+                    if status not in ("accepted", "running", "successful", "failed", "rejected"):
+                        self.log.warning(f"request {e['index'] + 1}: the CDS says {status!r}")
                     led.set(e, status=status, started=j.get("started"))
                     changed = True
                 if status == "successful":
@@ -535,6 +547,9 @@ class CdsEngine(Engine):
                                   f"({human_bytes(res.get('file:size') or 0)})")
                 elif status in ("failed", "rejected"):
                     await failed(c, e, await c.failure(e["job_id"]))
+                elif status in ("dismissed", "deleted"):  # removed on the CDS website: it will never finish
+                    await failed(c, e, f"the request was {status} on the CDS")
+                    changed = True
             return changed
 
         async def failed(c, e, why: str):
@@ -761,8 +776,8 @@ class CdsEngine(Engine):
                               requests={k: c.get(k, 0) for k in ("planned", "submitting", "queued", "ready",
                                                                  "downloaded", "done", "failed")})
 
-        ws = asyncio.create_task(watch_stop())
-        tk = asyncio.create_task(ticker())
+        ws = self._guard(asyncio.create_task(watch_stop()), "job control")
+        tk = self._guard(asyncio.create_task(ticker()), "progress")
         await queue_loop()
         if proc is not None:
             await loop.run_in_executor(None, proc.join)
@@ -809,12 +824,18 @@ class CdsEngine(Engine):
         self._ensure_output(files)
         out = self.output
         steps = out.instants[u.s:u.e]
-        tidx = {pd.Timestamp(t): i for i, t in enumerate(steps)}
+        # a monthly or yearly mean is stamped at some hour of its first days (accumulations not as the others)
+        kind = {"ym": "M", "y": "Y"}.get(self.desc["time"]["kind"])
+
+        def stamp(t):
+            return pd.Timestamp(t) if kind is None else pd.Timestamp(t).to_period(kind)
+
+        tidx = {stamp(t): i for i, t in enumerate(steps)}
         level_kind = {vp.var.param: vp.var.kind == "level" for vp in out.vars}
         groups: dict[tuple, dict[int, tuple]] = {}
         for f in files:
             for m in grib.index(f):
-                i = tidx.get(pd.Timestamp(m.valid))
+                i = tidx.get(stamp(m.valid))
                 if i is None:  # outside the job's period (a month asked for whole): not stored
                     continue
                 if m.param not in level_kind:

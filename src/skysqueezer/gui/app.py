@@ -407,8 +407,23 @@ def parse_points(text: str) -> list[Point]:
             parts = [f"p{n}"] + parts
         if len(parts) != 3:
             raise ValueError(f"line {n}: expected 'name, lat, lon'")
-        pts.append(Point(parts[0], float(parts[1]), float(parts[2])))
+        try:
+            lat, lon = float(parts[1]), float(parts[2])
+        except ValueError:
+            raise ValueError(f"line {n}: latitude and longitude must be numbers") from None
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            raise ValueError(f"line {n}: latitude and longitude must be numbers")
+        pts.append(Point(parts[0], lat, lon))
     return pts
+
+
+def box_edge(f: dict, side: str) -> float:
+    """One edge of the box. An emptied field is not 0: it would ask for another area than the one meant."""
+    if f[side] in (None, ""):
+        if f["mode"] == "bbox":
+            raise ValueError(f"enter the {side} edge of the box")
+        return 0.0
+    return float(f[side])
 
 
 def parse_attrs(text: str) -> dict:
@@ -1026,7 +1041,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                               </q-td>""")
                             with ui.row().classes("items-center gap-2") as level_row:
                                 level_select = ui.select([], multiple=True, label="Pressure levels (hPa)").props(
-                                    "use-chips dense outlined").classes("min-w-[28rem]")
+                                    "use-chips dense outlined").classes("w-[28rem] max-w-full")
                                 ui.button("All", on_click=lambda: level_select.set_value(list(level_select.options))).props("flat dense")
                                 ui.button("None", on_click=lambda: level_select.set_value([])).props("flat dense")
                             level_row.set_visibility(False)
@@ -1063,16 +1078,16 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                          "statistics chosen below.")
                                 ui.number("Hours per step", min=1, max=24 * 31, step=1).bind_value(f, "hours").classes(
                                     "w-40").bind_visibility_from(f, "freq", lambda v: v == "hours")
-                                with ui.row().classes("items-center gap-1 no-wrap") as tz_row:
+                                with ui.row().classes("items-center gap-1 no-wrap"):
                                     with_hint(ui.number("UTC offset (h)", min=-12, max=14, step=1).bind_value(
                                         f, "tz_offset").classes("w-36"),
                                         "0 = UTC days, 1 = from 00:00 CET")
-                                tz_row.bind_visibility_from(f, "freq", lambda v: v != "none")
                             with ui.row().classes("items-center gap-1") as stats_head:
                                 ui.label("Statistics per variable").classes("text-body2")
                                 tip("Each statistic is computed over every period and saved as its own array, named "
                                     "variable_statistic (t2m_mean, t2m_max). With one statistic the name is unchanged. "
-                                    "Defaults: sum for accumulated fields such as tp, mean otherwise.")
+                                    "Defaults: sum for accumulated fields such as tp, the first value for directions "
+                                    "and codes (they cannot be averaged), mean otherwise.")
                             stats_head.bind_visibility_from(f, "freq", lambda v: v != "none")
                             stats_box = ui.column().classes("gap-2")
                             time_parts_box = ui.column().classes("w-full gap-3")  # several datasets: one block each
@@ -1367,6 +1382,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     with ui.column().classes("w-full gap-3 edh-tour-launch"):
                         launch_btn = ui.button("Launch job", icon="rocket_launch").props(
                             "unelevated no-caps size=lg").classes("edh-primary-btn w-full")
+                        launch_btn.disable()  # until there is a plan
                         launch_why = ui.label().classes("edh-muted text-caption").props("role=status")
                         with ui.row().classes("w-full gap-1 no-wrap items-center"):
                             ui.button("Download job.json", icon="file_download", on_click=lambda: save_job_file()).props(
@@ -2411,7 +2427,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
             source=f["source"],
             dataset=f["dataset"], collection=f["collection"], dataset_url=None if cds else info.get("url"),
             variables=list(f["variables"]),
-            levels=([float(x) for x in f["levels"]] if cds else list(f["levels"])) or None,
+            levels=([level_number(x) for x in f["levels"]] if cds else list(f["levels"])) or None,
             cds=CdsSpec(grid=grid, options={k: v for k, v in f["cds_options"].items() if v not in (None, [], "")},
                         max_inflight=int(f["max_inflight"] or 4), pack=f["pack"],
                         max_request_gb=float(f["max_request_gb"] or 10)),
@@ -2421,8 +2437,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                           end_hour=end_hour, freq=f["freq"], hours=int(f["hours"] or 1),
                           tz_offset=int(f["tz_offset"] or 0),
                           stats={k: v for k, v in f["stats"].items() if k in f["variables"] and v}),
-            area=AreaSpec(mode=f["mode"], west=float(f["west"] or 0), south=float(f["south"] or 0),
-                          east=float(f["east"] or 0), north=float(f["north"] or 0), points=pts,
+            area=AreaSpec(mode=f["mode"], west=box_edge(f, "west"), south=box_edge(f, "south"),
+                          east=box_edge(f, "east"), north=box_edge(f, "north"), points=pts,
                           lon_convention=f["lon_convention"]),
             output=OutputSpec(
                 directory=f["directory"], name=f["name"], export_zarr=f["out_format"] != "icechunk",
@@ -2585,6 +2601,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     return
             try:
                 spec_ = build_spec()
+                if spec_.output.target_mode != "extend":
+                    spec_.output.check()
+                    if not re.match(r"[/~\\]|[A-Za-z]:", spec_.output.directory):
+                        raise ValueError("the output directory must be a full path (starting with / or ~)")
                 async with plan_lock():  # one plan at a time: a form changed meanwhile skips the stale ones
                     if seq != ctx["plan_seq"]:
                         return
@@ -2942,6 +2962,9 @@ def build_page(be, local: bool = False, embedded: bool = False):
         try:
             raw = await e.file.read()
             spec_ = JobSpec.parse(json.loads(raw.decode("utf-8")))
+            data_sources.get(spec_.source)
+            if spec_.time.freq not in FREQS:
+                raise ValueError(f"unknown time step {spec_.time.freq!r}; known: {', '.join(FREQS)}")
         except (ValueError, UnicodeDecodeError) as ex:  # JSONDecodeError is a ValueError
             ui.notify(f"{e.file.name}: {ex}", type="negative", multi_line=True)
             return
@@ -4157,7 +4180,8 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: bool = True, stdio: 
         if stdio:
             print(BUSY, flush=True)
             sys.exit(3)
-        raise SystemExit(f"port {port} is in use: choose another with --port")
+        raise SystemExit(f"cannot listen on {host}, port {port}: the port is in use (choose another with --port) or "
+                         f"{host} is not an address of this computer")
     if tok:
         app.add_middleware(TokenMiddleware, token=tok)
 

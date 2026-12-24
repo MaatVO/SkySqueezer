@@ -138,7 +138,10 @@ def grid(path, msg: Message) -> Grid:
             lon0 = _get(ec, h, "longitudeOfFirstGridPointInDegrees")
             dj, di = _get(ec, h, "jDirectionIncrementInDegrees"), _get(ec, h, "iDirectionIncrementInDegrees")
             lat = lat0 + np.arange(msg.nj) * (dj if lat1 >= lat0 else -dj)
-            lon = lon0 + np.arange(msg.ni) * di
+            if _get(ec, h, "jPointsAreConsecutive", 0) or _get(ec, h, "alternativeRowScanning", 0):
+                raise RuntimeError(f"the GRIB fields of {msg.short_name} are stored in an unusual order (column by column "
+                                   "or alternating rows), which this app does not read")
+            lon = lon0 + np.arange(msg.ni) * (-di if _get(ec, h, "iScansNegatively", 0) else di)
             return Grid("regular", np.round(lat, 6), np.round(lon, 6))
         lat = np.asarray(ec.codes_get_array(h, "latitudes"), dtype="f8").reshape(msg.nj, msg.ni)
         lon = np.asarray(ec.codes_get_array(h, "longitudes"), dtype="f8").reshape(msg.nj, msg.ni)

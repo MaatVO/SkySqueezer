@@ -6,6 +6,7 @@ space into processing *groups* that fit the memory budget.
 """
 
 import copy
+import math
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -42,6 +43,8 @@ def check_area(a: AreaSpec) -> None:
             raise PlanError("the longitudes of the box must be between -360 and 360")
     elif a.mode == "points":
         for p in a.points:
+            if not math.isfinite(p.lon):
+                raise PlanError(f"point {p.name}: longitude {p.lon} is not a number")
             if not -90 <= p.lat <= 90:
                 raise PlanError(f"point {p.name}: latitude {p.lat} out of range")
 
