@@ -22,6 +22,7 @@ from .gui import structure
 from .http import RequestCounter
 from .job import JobSpec, resolve_names
 from .planner import Plan, PlanError, combined_summary, store_plans
+from .sources import arco
 
 _DATASETS: dict[str, catalog.Dataset] = {}
 _STORE_CACHE: dict = {}
@@ -56,7 +57,7 @@ def sources_list() -> list[dict]:
 
 def keys_list() -> dict:
     """Every key; ``default`` is the Earth Data Hub default, ``defaults`` the default of each source."""
-    return {"default": keys.default_name(), "defaults": {p: keys.default_name(p) for p in sources.SOURCES},
+    return {"default": keys.default_name(), "defaults": {p: keys.default_name(p) for p, s in sources.SOURCES.items() if s.needs_key},
             "keys": [_key_row(k) for k in keys.list_keys()]}
 
 
@@ -116,6 +117,8 @@ def key_calibrate(name: str, used: int) -> dict:
 
 def collections(source: str = sources.EDH) -> list[dict]:
     """The dataset groups of a source: Earth Data Hub collections, or Climate Data Store product types."""
+    if source == sources.ARCO:
+        return arco.COLLECTIONS
     if sources.get(source).id == sources.CDS:
         from .sources.cds import catalog as cds_catalog
 
@@ -124,6 +127,8 @@ def collections(source: str = sources.EDH) -> list[dict]:
 
 
 def datasets(collection: str, source: str = sources.EDH) -> list[dict]:
+    if source == sources.ARCO:
+        return arco.DATASETS
     if sources.get(source).id == sources.CDS:
         from .sources.cds import catalog as cds_catalog
 
@@ -177,20 +182,20 @@ def cds_options(dataset: str, selection: dict) -> dict:
     return cds_catalog.option_state(cds_catalog.describe(dataset), cds_catalog.constraints(dataset), selection)
 
 
-def dataset_load(info: dict, key: str, refresh: bool = False) -> dict:
-    k = keys.get_key(key)
+def dataset_load(info: dict, key: str | None, refresh: bool = False) -> dict:
+    k = keys.get_key(key, info.get("source") or sources.EDH)
     url = info["url"]
     with _LOCK:
         ds = _DATASETS.get(url)
     if ds is None or refresh:
-        ds = catalog.load_dataset(url, k.secret, counter=RequestCounter(k.fingerprint), refresh=refresh, info=info)
+        ds = catalog.load_dataset(url, k.secret, counter=keys.counter(k), refresh=refresh, info=info)
         with _LOCK:
             _DATASETS[url] = ds
     return {"summary": ds.summary(),
             "variables": [{"name": v.name, "long_name": v.long_name, "units": v.units, "kind": v.kind,
                            "default_stat": v.default_stat(), **_grib(v.attrs)}
                           for v in ds.variables.values() if v.kind != "unsupported"],
-            "levels": None if ds.levels is None else ds.levels.tolist(),
+            "levels": None if ds.levels is None else ds.levels.tolist(), "level_dim": ds.meta.level_dim,
             "projection": projection.latlon(projection.regional_extent(ds.lat, ds.lon))}
 
 
@@ -251,7 +256,7 @@ def _part_plans(s: JobSpec) -> list[Plan]:
 def _grib(a: dict) -> dict:
     """What a variable's GRIB attributes say about it (for the variable's info pop-up)."""
     std = a.get("standard_name")
-    return {"param_id": a.get("GRIB_paramId"), "short_name": a.get("GRIB_shortName"),
+    return {"param_id": a.get("GRIB_paramId"), "short_name": a.get("GRIB_shortName") or a.get("GRIB_cfVarName"),
             "standard_name": std if std and std != "unknown" else None,
             "step_type": a.get("GRIB_stepType"), "level_type": a.get("GRIB_typeOfLevel")}
 
@@ -559,27 +564,27 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
     est = sample.estimate(p, smp, connections, chunking.compression_ratio(p))
     o = p.spec.output
     shards = _shards(p)
-    k = _key((spec.get("download") or {}).get("key"))
+    k = None if p.ds.arco else _key((spec.get("download") or {}).get("key"))
     return {"ok": True, "summary": p.summary(), "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p), "est": est, "shards": shards,
             "struct": structure.describe(p, chunking.compression_ratio(p), est.get("ratios")),
             **_copy(p, _disk(p, est["zarr"], est["download"])),
             "paths": _paths(p.spec.stores()[0]),
             "n_requests": p.n_requests, "sample": smp,
-            "sample_n": min(sample.DEFAULT_REQUESTS, p.n_requests),
+            "sample_n": sample.default_requests(p),
             "sample_requests": sample.DEFAULT_REQUESTS,
             "key": _key_row(k) if k else None}
 
 
-def sample_run(spec: dict, key: str, n: int, emit=None) -> dict:
+def sample_run(spec: dict, key: str | None, n: int, emit=None) -> dict:
     """Download ``n`` of the job's own chunks. A combined job shares them out over its datasets, each sampled
     with its own plan (each dataset keeps its own sample)."""
     s = JobSpec.from_dict(spec)
     if s.parts:
         _combined(s)  # in place; a single remaining part makes it a plain job
     plans = _part_plans(s) if s.parts else [_plan(s.to_dict())]
-    k = keys.get_key(key)
-    counter = RequestCounter(k.fingerprint)
+    k = keys.get_key(key, s.source)
+    counter = keys.counter(k)
     shares = [n // len(plans) + (i < n % len(plans)) for i in range(len(plans))]
     done = 0
     for p, m in zip(plans, shares):
@@ -700,7 +705,7 @@ def _resume_key(spec: dict, key: str | None) -> keys.ApiKey:
 
 def _set_job_key(d: Path, k: keys.ApiKey) -> None:
     """Record the key (by name; never the secret) the next run uses, and who resumed with it."""
-    runner.record_key(d, k.name)
+    runner.record_key(d, k.name or None)
 
 
 def job_resume(jid: str, key: str | None = None) -> dict:

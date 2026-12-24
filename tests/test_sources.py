@@ -136,5 +136,6 @@ def test_an_earth_data_hub_job_with_a_cds_key_is_refused(home):
 
 def test_sources_list_is_plain_data():
     rows = service.sources_list()
-    assert [r["id"] for r in rows] == ["edh", "cds"]
+    assert [r["id"] for r in rows] == ["edh", "cds", "arco"]
+    assert [r["id"] for r in rows if r["needs_key"]] == ["edh", "cds"]
     assert json.loads(json.dumps(rows)) == rows

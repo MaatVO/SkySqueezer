@@ -1,4 +1,4 @@
-"""Authenticated HTTP access to Earth Data Hub with retries and request accounting."""
+"""HTTP access to Zarr stores with retries: Earth Data Hub (with a key, requests counted) and public ones."""
 
 import asyncio
 import random
@@ -68,11 +68,12 @@ class RequestCounter:
                 self.month_used = max(self.month_used, total + self._pending)
 
 
-def proxy_from_env() -> str | None:
+def proxy_from_env(host: str | None = None) -> str | None:
+    """The HTTPS proxy of the environment, unless ``NO_PROXY`` excludes ``host`` (default: Earth Data Hub)."""
     import os
     from urllib.parse import urlparse
 
-    if any(h.strip() and DATA_HOST.endswith(h.strip().lstrip("*.")) for h in
+    if any(h.strip() and (host or DATA_HOST).endswith(h.strip().lstrip("*.")) for h in
            (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").split(",")):
         return None
     p = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
@@ -98,8 +99,21 @@ def key_allowed(url: str) -> bool:
     return host in {h.strip().lower() for h in (env("TRUSTED_HOSTS") or "").split(",") if h.strip()}
 
 
+class NoCounter(RequestCounter):
+    """For sources without a quota: counts nothing."""
+
+    def __init__(self):
+        self.fp, self.limit, self.month_used = "", None, 0
+
+    def reserve(self) -> None:
+        pass
+
+    def flush(self) -> None:
+        pass
+
+
 class EDHClient:
-    def __init__(self, secret: str, counter: RequestCounter | None = None, connections: int = 8,
+    def __init__(self, secret: str | None, counter: RequestCounter | None = None, connections: int = 8,
                  timeout: float = 300, retries: int = 6):
         self.secret = secret
         self.counter = counter
@@ -117,7 +131,7 @@ class EDHClient:
             connector=aiohttp.TCPConnector(limit=max(1, self.connections), ttl_dns_cache=600),
             trust_env=False,  # True would also inject ~/.netrc auth and clash with the Bearer header
         )
-        self.proxy = proxy_from_env()
+        self._proxies: dict[str, str | None] = {}
         return self
 
     async def __aexit__(self, *exc):
@@ -126,19 +140,57 @@ class EDHClient:
         if self.counter:
             self.counter.flush()
 
+    def proxy(self, url: str) -> str | None:
+        from urllib.parse import urlsplit
+
+        host = urlsplit(url).hostname or ""
+        if host not in self._proxies:
+            self._proxies[host] = proxy_from_env(host)
+        return self._proxies[host]
+
     async def get(self, url: str, missing_ok: bool = True) -> bytes | None:
         """GET ``url``. Returns ``None`` for 404 when ``missing_ok`` (absent Zarr chunk = fill value)."""
+        r = await self._get(url, missing_ok, {})
+        return None if r is None else r[0]
+
+    async def get_range(self, url: str, start: int, stop: int, version: str | None = None
+                        ) -> tuple[bytes, int | None, str | None] | None:
+        """Bytes ``start`` to ``stop`` (exclusive; fewer at the end) of ``url``, its full size and version; None when
+        it is absent. The size is None when the server ignored the range and sent everything. With the ``version`` of
+        an earlier part, raises ``partial.Changed`` when the object was replaced since."""
+        from .partial import Changed
+
+        r = await self._get(url, version is None, {"Range": f"bytes={start}-{stop - 1}"})
+        if r is None:
+            return None
+        data, status, headers = r
+        now = headers.get("x-goog-generation") or headers.get("ETag")
+        if version is not None and now != version:
+            raise Changed(url)
+        if status != 206:
+            if version is not None:
+                raise Changed(url)
+            return data, None, now
+        total = int(headers["Content-Range"].rpartition("/")[2])
+        if len(data) != min(stop, total) - start:
+            raise Fatal(f"{url} sent {len(data)} bytes of the {min(stop, total) - start} asked for")
+        return data, total, now
+
+    async def _get(self, url: str, missing_ok: bool, extra: dict):
+        """(body, status, headers), or None for a 404 when ``missing_ok``."""
         for attempt in range(1, self.retries + 1):
             counter, secret = self.counter, self.secret  # both change together when the job switches keys
             if counter:
                 counter.reserve()
             try:
-                auth = {"Authorization": f"Bearer {secret}"} if key_allowed(url) else {}
-                async with self.session.get(url, proxy=self.proxy, headers=auth) as r:
+                auth = {"Authorization": f"Bearer {secret}"} if secret and key_allowed(url) else {}
+                async with self.session.get(url, proxy=self.proxy(url), headers={**auth, **extra}) as r:
                     if r.status == 404 and missing_ok:
                         return None
                     if r.status == 404:
                         raise Fatal(f"HTTP 404 for {url}: not found")
+                    if r.status in (401, 403) and not auth:  # no key was sent: nothing to say about one
+                        raise Fatal(f"HTTP {r.status} for {url}: access denied")
                     if r.status == 401:
                         raise KeyRefused(f"HTTP 401 for {url}: API key rejected", 401, secret)
                     if r.status == 403:
@@ -150,7 +202,7 @@ class EDHClient:
                     r.raise_for_status()
                     data = await r.read()
                     self.bytes += len(data)
-                    return data
+                    return data, r.status, r.headers
             except (Fatal, QuotaReached):
                 raise
             except Exception as e:

@@ -6,7 +6,7 @@
 
 ### Squeeze the weather out of the sky, straight into a dataset.
 
-**SkySqueezer** is a resumable downloader for weather and climate datasets from **Earth Data Hub** and the **Copernicus Climate Data Store**. Pick the variables, the period, the area and the grid; get an analysis-ready **Icechunk** or **Zarr v3** store, through a web interface or the command line.
+**SkySqueezer** is a resumable downloader for weather and climate datasets from **Earth Data Hub**, the **Copernicus Climate Data Store** and **ARCO-ERA5** on Google Cloud. Pick the variables, the period, the area and the grid; get an analysis-ready **Icechunk** or **Zarr v3** store, through a web interface or the command line.
 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Zarr](https://img.shields.io/badge/Zarr-v3-orange)](https://zarr.dev/)
@@ -15,7 +15,7 @@
 [![Build](https://img.shields.io/github/actions/workflow/status/MaatVO/SkySqueezer/build.yml?label=build)](.github/workflows/build.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/MaatVO/SkySqueezer)](https://github.com/MaatVO/SkySqueezer/releases)
 
-[Sources](#data-sources) · [Features](#features) · [Installation](#installation) · [Getting Started](#getting-started) · [Climate Data Store](#climate-data-store) · [CLI](#command-line-interface) · [Output](#output-formats) · [Architecture](#architecture) · [How it works](docs/README.md)
+[Sources](#data-sources) · [Features](#features) · [Installation](#installation) · [Getting Started](#getting-started) · [Climate Data Store](#climate-data-store) · [ARCO-ERA5](#arco-era5) · [CLI](#command-line-interface) · [Output](#output-formats) · [Architecture](#architecture) · [How it works](docs/README.md)
 
 </div>
 
@@ -41,19 +41,20 @@ SkySqueezer handles the provider side (requests, quotas, queues, retries, resumi
 
 Choose the source first; the catalogue, the API key and the download strategy follow it.
 
-| | Earth Data Hub | Copernicus Climate Data Store |
-|---|---|---|
-| Datasets | ERA5 single and pressure levels, ERA5-Land, daily and monthly products | Every CDS dataset: ERA5, ERA5-Land, CERRA, CARRA, derived products, CMIP6 and more |
-| Access | Direct reads of Zarr chunks | Queued requests, produced by the CDS, then downloaded |
-| Limit | 500,000 requests per month | A cost limit per request, and throttling of busy clients |
-| Strategy | Fetch only the chunks the selection touches; track the quota | Pack the selection into the fewest requests the limits allow; never send one twice |
-| Formats | Zarr | GRIB and NetCDF |
+| | Earth Data Hub | Copernicus Climate Data Store | ARCO-ERA5 (Google Cloud) |
+|---|---|---|---|
+| Datasets | ERA5 single and pressure levels, ERA5-Land, daily and monthly products | Every CDS dataset: ERA5, ERA5-Land, CERRA, CARRA, derived products, CMIP6 and more | ERA5 hourly from 1940: surface, 37 pressure levels, 137 model levels |
+| Access | Direct reads of Zarr chunks | Queued requests, produced by the CDS, then downloaded | Direct reads of public Zarr chunks, no key |
+| Limit | 500,000 requests per month | A cost limit per request, and throttling of busy clients | None |
+| Strategy | Fetch only the chunks the selection touches; track the quota | Pack the selection into the fewest requests the limits allow; never send one twice | Read only the needed levels and latitudes of each hourly chunk |
+| Formats | Zarr | GRIB and NetCDF | Zarr |
+| Best for | Long series, small areas | Everything else the CDS has | Many variables or levels, large areas, short periods |
 
 ## Features
 
 ### 🌍 Dataset discovery and selection
 
-- Browse the Earth Data Hub and Climate Data Store catalogues from the same screen.
+- Browse the Earth Data Hub, Climate Data Store and ARCO-ERA5 datasets from the same screen.
 - Discover variables and pressure levels from live metadata (STAC and Zarr for Earth Data Hub, the dataset forms and constraints for the CDS).
 - ERA5 single and pressure levels, ERA5-Land, CERRA, CARRA, daily and monthly statistics, projections and other derived products.
 - Inspect available temporal and spatial coordinates before downloading.
@@ -105,7 +106,7 @@ The planning engine estimates:
 - The cost of each CDS request against the dataset's limit, priced for free by the CDS itself.
 - Estimated storage requirements.
 
-For Earth Data Hub jobs, an optional sampling operation downloads a selection of real source chunks to measure actual transfer speeds, compression ratios and output sizes, and recommends a number of parallel connections. Sampling uses 12 real API requests and requires explicit confirmation.
+For Earth Data Hub and ARCO-ERA5 jobs, an optional sampling operation downloads a selection of real source chunks to measure actual transfer speeds, compression ratios and output sizes, and recommends a number of parallel connections. On Earth Data Hub it uses real API requests and requires explicit confirmation.
 
 ### ⚡ Resumable background downloads
 
@@ -118,7 +119,7 @@ Downloads are designed to be robust, even when working with large datasets or un
 - Dynamically change the number of parallel connections.
 - Recover interrupted jobs without downloading already committed chunks again.
 
-Each download is organized into processing units aligned with the source data's chunk structure (Earth Data Hub) or with the requests sent (CDS).
+Each download is organized into processing units aligned with the source data's chunk structure (Earth Data Hub, ARCO-ERA5) or with the requests sent (CDS).
 
 Every completed unit is committed to Icechunk, providing a reliable checkpoint for recovery.
 
@@ -236,7 +237,7 @@ The first time you open the application, it offers a short guided tour of the wh
 
 ### 1. Configure your API keys
 
-Obtain an API key from [Earth Data Hub](https://earthdatahub.destine.eu/), the [Climate Data Store](https://cds.climate.copernicus.eu/), or both.
+Obtain an API key from [Earth Data Hub](https://earthdatahub.destine.eu/), the [Climate Data Store](https://cds.climate.copernicus.eu/), or both. ARCO-ERA5 needs no key: skip this step if you only use that source.
 
 You can configure it through the application's **Keys** tab or using the CLI:
 
@@ -264,7 +265,7 @@ Keys for the [Copernicus Climate Data Store](https://cds.climate.copernicus.eu/)
 
 ### 2. Select your dataset
 
-Choose the source first, at the top of the **Dataset** section: **Earth Data Hub** or **Climate Data Store**. The catalogue, the selected dataset and the API key in the top bar then follow that source; each source remembers its own selection.
+Choose the source first, at the top of the **Dataset** section: **Earth Data Hub**, **Climate Data Store** or **ARCO-ERA5**. The catalogue, the selected dataset and the API key in the top bar then follow that source; each source remembers its own selection.
 
 Browse the datasets of that source.
 
@@ -458,6 +459,19 @@ NetCDF is read with [netCDF4](https://unidata.github.io/netcdf4-python/) (NetCDF
 
 ---
 
+## ARCO-ERA5
+
+[ARCO-ERA5](https://github.com/google-research/arco-era5) is ERA5 as public Zarr on Google Cloud Storage, prepared by Google Research. There is no key, quota or queue. Two hourly datasets on the 0.25° grid are available, from 1940:
+
+- **single and pressure levels**: 262 surface variables and 11 variables on 37 pressure levels, in one dataset, so one job can take both;
+- **model levels**: 14 variables on the 137 model levels.
+
+Each source chunk is one hour of the whole globe. The application downloads only the parts of it that hold your levels and latitudes (one pressure level is about 2.5 MB of an 85 MB chunk), but the number of downloads follows the number of hours whatever the area: a year of one surface variable is 8,760 chunks and up to about 20 GB. For long series of a small area, Earth Data Hub is much lighter.
+
+The most recent months are preliminary (ERA5T) and can still change; the plan warns when your period includes them. See the [documentation](docs/arco-era5.md) for how it works.
+
+---
+
 ## Command-Line Interface
 
 In addition to the web interface, the application provides a CLI for scripting, automation and headless workflows.
@@ -483,6 +497,13 @@ sks-dl datasets --source cds
 sks-dl datasets --source cds --collection Reanalysis
 ```
 
+List the ARCO-ERA5 datasets, and the variables of one (no key needed):
+
+```bash
+sks-dl datasets --source arco
+sks-dl variables arco-era5-single-and-pressure-levels --source arco
+```
+
 ### Download planning
 
 Create a job specification through the web interface and save it as `job.json`.
@@ -499,7 +520,7 @@ Optionally benchmark the download using real source chunks:
 sks-dl plan job.json --sample
 ```
 
-This operation uses 12 API requests and asks for confirmation.
+On Earth Data Hub this uses API requests and asks for confirmation.
 
 For a CDS job, `sks-dl plan` lists the requests the job will send, their cost against the dataset's limit and any constraint or licence problem. It is free and does not enter the queue.
 
@@ -694,7 +715,7 @@ Additional options include compression levels, shuffle filters, optional shardin
 
 ## Architecture
 
-The [documentation](docs/README.md) explains every part in detail, with diagrams: the [architecture](docs/architecture.md), [jobs](docs/jobs.md), the [Earth Data Hub](docs/earth-data-hub.md) and [Climate Data Store](docs/climate-data-store.md) pipelines, [storage](docs/storage.md), [remote use](docs/remote.md), [keys and quota](docs/keys-and-quota.md) and [releases](docs/releases.md).
+The [documentation](docs/README.md) explains every part in detail, with diagrams: the [architecture](docs/architecture.md), [jobs](docs/jobs.md), the [Earth Data Hub](docs/earth-data-hub.md), [Climate Data Store](docs/climate-data-store.md) and [ARCO-ERA5](docs/arco-era5.md) pipelines, [storage](docs/storage.md), [remote use](docs/remote.md), [keys and quota](docs/keys-and-quota.md) and [releases](docs/releases.md).
 
 SkySqueezer is organized around a modular download and processing pipeline. Each source plugs in its own catalogue, planner and engine; everything from decoding onwards is shared.
 
@@ -749,6 +770,7 @@ SkySqueezer is organized around a modular download and processing pipeline. Each
 | `planner` | Translates user selections into source chunk indices and processing units. |
 | `engine` | Downloads source chunks asynchronously using configurable parallel connections. |
 | `sources.cds` | Climate Data Store catalogue, request planner, request ledger and queue, GRIB and NetCDF decoding. |
+| `sources.arco`, `partial` | ARCO-ERA5 datasets and metadata (Zarr v2); reading parts of large chunks. |
 | `processor` | Decodes, subsets, aggregates and writes data into Icechunk. |
 | `store` | Handles storage operations and Zarr export. |
 | `runner` | Launches and manages detached background workers. |
@@ -781,7 +803,7 @@ This allows large downloads to run without requiring the entire dataset to fit i
 
 ## Testing
 
-The project includes automated tests against a local mock Earth Data Hub and a local fake Climate Data Store.
+The project includes automated tests against a local mock Earth Data Hub, a local fake Climate Data Store and a local fake Google Cloud bucket.
 
 Run the test suite with:
 
@@ -803,7 +825,7 @@ This prevents the application from performing uncached metadata requests, making
 
 ## Notes and Limitations
 
-- Supported Zarr layouts include `(time, lat, lon)`, `(time, level, lat, lon)` with a level chunk size of 1, and static `(lat, lon)` arrays.
+- Supported Zarr layouts include `(time, lat, lon)`, `(time, level, lat, lon)` with a level chunk size of 1 (any size on ARCO-ERA5), and static `(lat, lon)` arrays.
 - One download job writes to its own Icechunk repository (two when it saves both grids). Do not run multiple jobs targeting the same output repository.
 - Daily sums of accumulated ERA5 variables use the observations whose `valid_time` falls within the selected day. This corresponds to hours 00–23 UTC, adjusted for the configured UTC offset. ECMWF daily totals conventionally use hours 01–24, so an appropriate offset should be applied when reproducing that convention.
 - CDS queue waits are outside the application's control and vary from seconds to hours for the same request, so the application does not forecast how long a CDS job takes; the job card shows the waits as they happen.
@@ -841,6 +863,7 @@ SkySqueezer builds upon the open scientific data ecosystem and the infrastructur
 
 - **[Earth Data Hub](https://earthdatahub.destine.eu/)** — data access, catalogue services and underlying meteorological datasets.
 - **[Copernicus Climate Data Store](https://cds.climate.copernicus.eu/)** — catalogue and retrieve services for the Copernicus climate datasets.
+- **[ARCO-ERA5](https://github.com/google-research/arco-era5)** — ERA5 on Google Cloud Storage (Carver & Merose, 2023).
 - **[ecCodes](https://confluence.ecmwf.int/display/ECC)** — GRIB decoding.
 - **[netCDF4](https://unidata.github.io/netcdf4-python/)** — NetCDF reading (CDS products without GRIB).
 - **[Zarr](https://zarr.dev/)** — scalable storage for multidimensional scientific data.

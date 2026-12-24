@@ -16,6 +16,7 @@ fetch it, a shared processor writes it to Icechunk, and an export produces the f
 | [Jobs](jobs.md) | The job file, the job folder, job states, pause, resume and cancel |
 | [Earth Data Hub pipeline](earth-data-hub.md) | Catalogue, planning in source chunks and units, the async engine, sampling |
 | [Climate Data Store pipeline](climate-data-store.md) | Dataset forms, request packing, the request ledger, the adaptive queue, GRIB and NetCDF |
+| [ARCO-ERA5 pipeline](arco-era5.md) | Public hourly chunks on Google Cloud, reading parts of them, the time axis, units and memory |
 | [Storage](storage.md) | Icechunk commits, the Zarr export, chunk layouts, compression, extending a store |
 | [Remote use over SSH](remote.md) | Connecting to a server, the agent, the code bundle, the launcher |
 | [A server shared by a team](shared-server.md) | Shared jobs across accounts, resuming with your own key, writing to a NAS |

@@ -17,10 +17,13 @@ def classify_error(err: object) -> str:
     return "other"
 
 
-def dataset_error(err: object, key: str | None, service: str = "Earth Data Hub") -> dict:
+def dataset_error(err: object, key: str | None, service: str = "Earth Data Hub", needs_key: bool = True) -> dict:
     """What to show when a dataset cannot be loaded: ``kind``, a one-line ``title``, the raw ``details``
     and the ``action`` that fits ('keys', 'retry' or None)."""
     kind = classify_error(err)
+    if kind == "auth" and not needs_key:  # public data: something on the way refused, not a key
+        return {"kind": kind, "title": f"{service} refused access. A firewall or proxy on this network may block it.",
+                "details": str(err), "action": "retry"}
     if kind == "auth":
         who = f" the key '{key}'" if key else " the key"
         return {"kind": kind, "title": f"{service} rejected{who}.", "details": str(err), "action": "keys"}

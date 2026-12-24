@@ -16,9 +16,10 @@ import aiohttp
 import numpy as np
 import pandas as pd
 
-from .codecs import ChunkDecoder
+from .codecs import ChunkDecoder, chunk_key
 from .http import EDHClient
 from .paths import cache_dir, env
+from .sources import ARCO, arco
 from .util import read_json, write_json_atomic
 
 log = logging.getLogger("edh.catalog")
@@ -118,11 +119,11 @@ def find_dataset(dataset_id: str, collection: str = "era5") -> dict:
 def dataset_info(spec) -> dict:
     """Catalogue entry for a job; a job with an explicit ``dataset_url`` works without STAC."""
     try:
-        info = find_dataset(spec.dataset, spec.collection)
+        info = arco.find(spec.dataset) if spec.source == ARCO else find_dataset(spec.dataset, spec.collection)
     except Exception:
         if not spec.dataset_url:
             raise
-        info = {"id": spec.dataset, "title": spec.dataset, "collection": spec.collection}
+        info = {"id": spec.dataset, "title": spec.dataset, "collection": spec.collection, "source": spec.source}
     if spec.dataset_url:
         info = dict(info, url=spec.dataset_url.rstrip("/"))
     return info
@@ -208,15 +209,26 @@ def _url_hash(url: str) -> str:
     return hashlib.sha1(url.encode()).hexdigest()[:16]
 
 
-async def _fetch_coord(client: EDHClient, url: str, name: str, meta: dict) -> list:
+async def _fetch_coord(client: EDHClient, url: str, name: str, meta: dict) -> list | dict:
     dec = ChunkDecoder(meta)
-    raw = await client.get(f"{url}/{name}/c/0", missing_ok=False)
-    return dec.decode(raw)[: meta["shape"][0]].tolist()
+    n, size = meta["shape"][0], dec.shape[0]
+    raw = await asyncio.gather(*(client.get(f"{url}/{name}/{chunk_key(meta, (i,))}", missing_ok=False)
+                                 for i in range(-(-n // size))))
+    v = np.concatenate([dec.decode(r) for r in raw])[:n]
+    if n > 100_000 and np.issubdtype(v.dtype, np.integer) and len(set(np.diff(v).tolist())) == 1:
+        return {"start": int(v[0]), "step": int(v[1] - v[0]), "n": n}  # a regular axis of a century of hours
+    return v.tolist()
 
 
-async def fetch_structure(url: str, client: EDHClient) -> dict:
-    raw = await client.get(f"{url}/zarr.json", missing_ok=False)
-    zj = json.loads(raw)
+def _coord(v: list | dict) -> np.ndarray:
+    return v["start"] + v["step"] * np.arange(v["n"], dtype="i8") if isinstance(v, dict) else np.asarray(v)
+
+
+async def fetch_structure(url: str, client: EDHClient, v2: bool = False) -> dict:
+    if v2:
+        zj = arco.to_v3(json.loads(await client.get(f"{url}/.zmetadata", missing_ok=False)))
+    else:
+        zj = json.loads(await client.get(f"{url}/zarr.json", missing_ok=False))
     dm = parse_metadata(url, zj)
     coords = {}
     for name in filter(None, (dm.time_dim, dm.level_dim, dm.lat_dim, dm.lon_dim)):
@@ -235,12 +247,30 @@ class Dataset:
         self.lat = np.asarray(coords[m.lat_dim], dtype="f8")
         self.lon = np.asarray(coords[m.lon_dim], dtype="f8")
         self.levels = np.asarray(coords[m.level_dim]) if m.level_dim else None
+        self.arco = self.info.get("source") == ARCO
+        if self.arco and self.levels is not None and np.array_equal(self.levels, self.levels.astype("i8")):
+            self.levels = self.levels.astype("i8")  # model levels are stored as 1.0, 2.0, ...
         self.time = None
+        self.first = 0  # the first time index with data
+        self.final_end = None  # the end of the final data (exclusive): later steps are preliminary
         if m.time_dim:
             tattrs = m.arrays[m.time_dim]["attributes"]
             unit, _, origin = tattrs["units"].partition(" since ")
             self.time_units = tattrs["units"]
-            self.time = pd.Timestamp(origin) + pd.to_timedelta(np.asarray(coords[m.time_dim]), unit=unit)
+            self.time = pd.Timestamp(origin) + pd.to_timedelta(_coord(coords[m.time_dim]), unit=unit)
+            self._clip_to_valid()
+
+    def _clip_to_valid(self) -> None:
+        """An axis longer than its data (ARCO-ERA5: 1900 to 2050) says in ``valid_time_*`` which days hold data. The
+        end is cut off; the start stays, so that an index still names the store's chunk (see ``first``)."""
+        a = self.meta.attrs
+        if not a.get("valid_time_start") or not a.get("valid_time_stop"):
+            return
+        ends = [pd.Timestamp(a[k]) + pd.Timedelta(days=1)  # the last day is included
+                for k in ("valid_time_stop", "valid_time_stop_era5t") if a.get(k)]
+        self.time = self.time[:int(self.time.searchsorted(max(ends)))]
+        self.first = int(self.time.searchsorted(pd.Timestamp(a["valid_time_start"])))
+        self.final_end = ends[0] if max(ends) > ends[0] else None
 
     @property
     def variables(self) -> dict[str, Variable]:
@@ -248,7 +278,7 @@ class Dataset:
 
     @property
     def time_range(self):
-        return (self.time[0], self.time[-1]) if self.time is not None else (None, None)
+        return (self.time[self.first], self.time[-1]) if self.time is not None else (None, None)
 
     def time_step(self) -> pd.Timedelta | None:
         if self.time is None or len(self.time) < 2:
@@ -291,7 +321,7 @@ def load_dataset(url: str, secret: str, counter=None, refresh: bool = False, inf
 
         async def go():
             async with EDHClient(secret, counter=counter, connections=2, timeout=120, retries=3) as c:
-                return await fetch_structure(url, c)
+                return await fetch_structure(url, c, v2=(info or {}).get("source") == ARCO)
         try:
             v = asyncio.run(go())
             write_json_atomic(path, {"t": time.time(), "url": url, "v": v})

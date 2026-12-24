@@ -23,7 +23,7 @@ SLAB_VALUES = 1 << 24  # source values regridded at once (64 MB of float32)
 
 def averages(name: str, attrs: dict) -> bool:
     """Whether a variable can be averaged over an area (not a code or a direction)."""
-    return (attrs.get("GRIB_shortName") or name) not in CODES and name not in CODES \
+    return (attrs.get("GRIB_shortName") or attrs.get("GRIB_cfVarName") or name) not in CODES and name not in CODES \
         and str(attrs.get("units", "")).strip().lower() not in DIRECTION_UNITS
 
 

@@ -10,6 +10,8 @@ each source has its own default key.
 | Earth Data Hub | `~/.config/sks-dl/keys.json` | `~/.netrc`, entry `machine data.earthdatahub.destine.eu` (the password is the key) |
 | Climate Data Store | `~/.config/sks-dl/keys.json` | `~/.cdsapirc` (or `$CDSAPI_RC`), or the `CDSAPI_URL` / `CDSAPI_KEY` variables: what the `cdsapi` package uses |
 
+ARCO-ERA5 is public: it has no keys, and no key of another source is ever sent to it.
+
 Keys are added in the **Keys** tab or with `sks-dl keys add NAME [--source cds]`. `keys.json` is written with
 permissions 0600. A damaged `keys.json` is set aside as `keys.json.bad` instead of stopping the app.
 

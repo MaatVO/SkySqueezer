@@ -10,7 +10,7 @@ from ..job import FREQS
 
 TITLES = {1: "Dataset", 2: "Variables and levels", 3: "Time", 4: "Area", 5: "Output"}
 REQUIRED = {1, 2, 3, 4}
-SOURCES = {"edh": "Earth Data Hub", "cds": "Climate Data Store"}
+SOURCES = {"edh": "Earth Data Hub", "cds": "Climate Data Store", "arco": "ARCO-ERA5"}
 FORMATS = {"zarr": "Zarr", "both": "Zarr + Icechunk", "icechunk": "Icechunk"}
 TIME_KEYS = ("start", "end", "start_hour", "end_hour", "freq", "hours", "tz_offset")
 AREA_KEYS = ("mode", "west", "south", "east", "north", "points", "lon_convention", "grid", "grid_custom")

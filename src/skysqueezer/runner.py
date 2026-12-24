@@ -300,7 +300,7 @@ def _run_with_storage(make) -> str:
             return status
 
 
-def record_key(job_dir: Path, name: str, why: str | None = None) -> None:
+def record_key(job_dir: Path, name: str | None, why: str | None = None) -> None:
     """Record in job.json the key (by name; never the secret) the job runs with from now on, who chose it and when.
     ``why``: set when the worker switched by itself (``download.rotate_keys``)."""
     meta = read_json(Path(job_dir) / "job.json", None, dict)

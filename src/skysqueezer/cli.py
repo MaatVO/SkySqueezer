@@ -62,10 +62,12 @@ def main(argv=None):
     x = ks.add_parser("test", help="check a key (Earth Data Hub: 1 request; CDS: free)"); x.add_argument("name", nargs="?")
 
     x = sub.add_parser("datasets", help="list datasets of a collection"); x.add_argument("--collection")
-    x.add_argument("--source", choices=["edh", "cds"], default="edh",
-                   help="cds: the Climate Data Store (--collection is then a product type, e.g. Reanalysis)")
+    x.add_argument("--source", choices=["edh", "cds", "arco"], default="edh",
+                   help="cds: the Climate Data Store (--collection is then a product type, e.g. Reanalysis); "
+                        "arco: ARCO-ERA5 on Google Cloud (no key)")
     x = sub.add_parser("variables", help="list variables of a dataset (a few requests, cached)")
     x.add_argument("dataset"); x.add_argument("--collection", default="era5")
+    x.add_argument("--source", choices=["edh", "arco"], default="edh", help="arco: ARCO-ERA5 on Google Cloud (no key)")
     x = sub.add_parser("plan", help="show what a job file would download"); x.add_argument("job_file")
     x.add_argument("--sample", type=int, nargs="?", const=40, metavar="N",
                    help="measure sizes and speed on N real chunks of the job (USES N REQUESTS of your quota)")
@@ -174,24 +176,25 @@ def main(argv=None):
                     print(f"{d['id']:<56} {d['category']:<26} {d['title']}")
             return
         from . import catalog
+        from .sources import arco
 
-        for d in catalog.datasets(a.collection or "era5"):
+        for d in arco.DATASETS if a.source == "arco" else catalog.datasets(a.collection or "era5"):
             print(f"{d['id']:<48} {d['size']:>9}  {d['title']}")
         return
     if a.cmd == "variables":
         from . import catalog, keys
-        from .http import RequestCounter
+        from .sources import arco
 
-        key = keys.get_key()
-        info = catalog.find_dataset(a.dataset, a.collection)
-        ds = catalog.load_dataset(info["url"], key.secret, counter=RequestCounter(key.fingerprint), info=info)
+        key = keys.get_key(provider=a.source)
+        info = arco.find(a.dataset) if a.source == "arco" else catalog.find_dataset(a.dataset, a.collection)
+        ds = catalog.load_dataset(info["url"], key.secret, counter=keys.counter(key), info=info)
         _p(ds.summary())
+        w = min(48, max((len(n) for n in ds.variables), default=10))
         for v in ds.variables.values():
-            print(f"{v.name:<10} {v.kind:<11} {v.units:<14} {v.long_name}")
+            print(f"{v.name:<{max(10, w)}} {v.kind:<11} {v.units:<14} {v.long_name}")
         return
     if a.cmd == "plan":
         from . import catalog, keys
-        from .http import RequestCounter
         from .job import JobSpec
         from .planner import Plan
 
@@ -228,7 +231,7 @@ def main(argv=None):
             return
         key = keys.get_key(spec.download.key, sources.require_jobs(spec.source).id)
         info = catalog.dataset_info(spec)
-        ds = catalog.load_dataset(info["url"], key.secret, counter=RequestCounter(key.fingerprint), info=info)
+        ds = catalog.load_dataset(info["url"], key.secret, counter=keys.counter(key), info=info)
         plan = Plan(spec, ds)
         s = plan.summary()
         s.pop("download_bytes_est"); s.pop("output_bytes_uncompressed"); s.pop("raw_bytes"); s.pop("eta_s")
@@ -236,9 +239,11 @@ def main(argv=None):
 
         if a.sample:
             n = min(a.sample, plan.n_requests)
-            if not a.yes and input(f"This uses {n} requests of your quota (key '{key.name}'). Continue? [y/N] ").strip().lower() != "y":
+            if ds.arco:  # no quota to spare, but chunks of up to 100 MB
+                n = min(n, sample.default_requests(plan))
+            elif not a.yes and input(f"This uses {n} requests of your quota (key '{key.name}'). Continue? [y/N] ").strip().lower() != "y":
                 return
-            r = asyncio.run(sample.run(plan, key.secret, RequestCounter(key.fingerprint), n=n))
+            r = asyncio.run(sample.run(plan, key.secret, keys.counter(key), n=n))
             print(f"suggested connections: {r['suggested']}")
         est = sample.estimate(plan, sample.last_result(ds.url), spec.download.connections, chunking.compression_ratio(plan))
         s["download"] = human_bytes(est["download"]) + (f" (±{max(1, round(200 * est['download_err']))}%)" if est.get("download_err") else "" if est["download_measured"] else " (estimate)")
@@ -301,7 +306,7 @@ def main(argv=None):
             except ValueError as e:
                 sys.exit(str(e))
             service._set_job_key(job, k)
-            print(f"continuing with key '{k.name}'")
+            print(f"continuing with key '{k.name}'" if k.name else "this job's source needs no key")
         if a.foreground:
             sys.exit(0 if runner.run_foreground(job, verbose=True) == "completed" else 1)
         print(f"resumed in the background (pid {runner.launch(job)})")

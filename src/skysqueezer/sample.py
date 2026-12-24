@@ -32,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numcodecs
 import numpy as np
 
+from . import partial
 from .aggregate import bitround, reduce_periods
 from .http import EDHClient
 from .paths import cache_dir
@@ -42,14 +43,23 @@ SAMPLE_CONNECTIONS = 18  # parallel requests of the speed test
 SEQUENTIAL = 2  # first requests one at a time: single-connection speed and latency
 MAX_KEPT = 64  # sampled chunks kept (compressed, as downloaded) per dataset for the Zarr size estimate
 MAX_CONNECTIONS = 32
+MAX_BYTES = 300e6  # ARCO-ERA5: a chunk can be 100 MB, so fewer are sampled when they are that big
 MASKED_NAN = 0.02  # a variable whose sampled real cells are more than this empty is "masked" (land or sea only)
 MASK_CONTRAST = 0.3  # the empty share must differ this much between sea and land cells to follow the land mask
+
+
+def default_requests(plan) -> int:
+    """How many chunks a sample of this job downloads."""
+    n = min(DEFAULT_REQUESTS, plan.n_requests)
+    if plan.ds.arco and plan.n_requests:
+        n = min(n, max(4, int(MAX_BYTES * plan.n_requests / max(1.0, plan.raw_bytes * plan.compression))))
+    return n
 
 
 RAW_TTL = 2 * 86400  # sampled chunks a job may reuse instead of downloading them again (recent data can be revised)
 
 
-def raw_name(chunk_url: str) -> str:
+def raw_name(chunk_url: str) -> str:  # or ``Plan.chunk_name``, for a part of a chunk
     """The file name ``raw_path`` gives a chunk; touches no disk (``raw_path`` creates the cache folder each call)."""
     return hashlib.sha256(chunk_url.encode()).hexdigest()
 
@@ -287,6 +297,9 @@ def _record(plan, vp, c, data: bytes | None) -> dict:
     t, li, ty, tx = c[2], c[3], c[4], c[5]
     rec = {"var": vp.var.name, "t": t, "l": li, "ty": ty, "tx": tx, "bytes": len(data or b""),
            "missing": data is None, "nan_land": None, "nan_sea": None, "land_cells": None, "sea_cells": None}
+    if plan.ds.arco:  # every chunk is the whole globe: its size follows the bytes read, not where it lies
+        rec["raw"] = plan.chunk_raw[c[1], li]
+        return rec
     g = _land_grid(plan.ds)
     ny, nx = vp.var.shape[-2], vp.var.shape[-1]
     r0, c0 = ty * vp.cy, tx * vp.cx
@@ -328,12 +341,10 @@ async def run(plan, secret: str, counter, n: int = DEFAULT_REQUESTS, progress=No
 
     async with EDHClient(secret, counter=counter, connections=max(1, conc), retries=2) as client:
         async def one(c):
-            vp = plan.vars[c[1]]
             t = time.perf_counter()
-            url = vp.chunk_url(plan.ds.url, c[2], c[3], c[4], c[5])
-            data = await client.get(url)
+            data = await plan.fetch(client, c)
             try:
-                _keep_raw(url, data)  # the job will use it instead of paying the request again
+                _keep_raw(plan.chunk_name(c), data)  # the job will use it instead of paying the request again
             except OSError:
                 pass
             got[c] = (data, time.perf_counter() - t)
@@ -444,6 +455,22 @@ def _cut(plan, vp, c, arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr[..., ii[0]:ii[-1] + 1, jj[0]:jj[-1] + 1], dtype=np.float32)
 
 
+def _cut_part(plan, vp, li: int | None, data: bytes) -> np.ndarray:
+    """``_cut`` for a chunk of ARCO-ERA5 (one hour, maybe a part of it). ValueError when the sample was taken for
+    another area or level and lacks these cells."""
+    item = vp.var.decoder().dtype.itemsize
+    level = None if li is None else next((i for i in vp.level_idx if i // vp.lc == li), None)
+    if li is not None and level is None:
+        raise ValueError("sampled for other levels")
+    ii, jj, paired = _cut_index(plan, vp, 0, 0)
+    rows = np.unique(ii)
+    raw = partial.take(data, [vp.byte_range(level, int(r), int(r) + 1, item) for r in rows])
+    arr = np.frombuffer(raw, dtype=vp.var.decoder().dtype).reshape(1, len(rows), vp.cx)
+    if paired:
+        return np.ascontiguousarray(arr[:, np.searchsorted(rows, ii), jj], dtype=np.float32)
+    return np.ascontiguousarray(arr[..., jj[0]:jj[-1] + 1], dtype=np.float32)
+
+
 def _cut_frac(plan, vp, ty: int, tx: int, kind: str) -> float:
     """Share of a tile's output cells that hold data for ``kind`` (1 for "cells")."""
     g = _land_grid(plan.ds)
@@ -532,7 +559,7 @@ def output_fit(plan, result: dict | None = None) -> dict[str, tuple[float, float
     out = {}
     for vp in plan.vars:
         rs = recs.get(vp.var.name)
-        if not rs:
+        if not rs or (plan.ds.arco and plan.spec.time.freq != "none"):  # one hour says nothing of a statistic
             continue
         key = _fit_key(plan, vp, result)
         with _FITS_LOCK:
@@ -559,7 +586,15 @@ def _var_fit(plan, vp, rs: list[dict], L: int) -> dict[str, tuple[float, float]]
 
     def one(r) -> list[tuple]:  # (stat index, encoded bytes, raw bytes x data share, raw bytes)
         f = d / _bin_name(r)
-        if r["missing"]:
+        a0 = None
+        if plan.ds.arco:
+            if r["missing"] or not f.exists():
+                return []
+            try:
+                a0 = _cut_part(plan, vp, r["l"], f.read_bytes())
+            except (OSError, ValueError, RuntimeError):
+                return []
+        elif r["missing"]:
             arr = dec.empty()
         elif f.exists():
             try:
@@ -569,7 +604,7 @@ def _var_fit(plan, vp, rs: list[dict], L: int) -> dict[str, tuple[float, float]]
         else:
             return []
         c = (r["var"], 0, r["t"], r["l"], r["ty"], r["tx"])
-        a0 = _cut(plan, vp, c, arr)
+        a0 = _cut(plan, vp, c, arr) if a0 is None else a0
         share = _cut_frac(plan, vp, r["ty"], r["tx"], kind)
         got = []
         for k, stat in enumerate(vp.stats):
@@ -644,7 +679,15 @@ def download_fit(plan, result: dict | None) -> dict[str, tuple[float, float | No
         name = vp.var.name
         n_chunks = per_var.get(name, 0)
         rs = recs.get(name)
-        if rs:
+        if plan.ds.arco:
+            X, rs = plan.raw_per_var.get(name, 0.0), [r for r in rs or [] if r.get("raw")]
+            if rs:
+                total, se = _ratio_fit(np.array([r["bytes"] for r in rs], dtype=float),
+                                       np.array([r["raw"] for r in rs], dtype=float), X, n_chunks)
+                out[name] = (total, se, True)
+            else:
+                out[name] = (X * plan.compression, None, False)
+        elif rs:
             kind = _kind(rs, has_mask)
             y = np.array([r["bytes"] for r in rs], dtype=float)
             x = np.array([_x_chunk(plan, vp, r["t"], r["ty"], r["tx"], kind) for r in rs], dtype=float)
