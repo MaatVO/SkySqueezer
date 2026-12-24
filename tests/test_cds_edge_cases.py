@@ -3,6 +3,7 @@ against the values the fake CDS encodes (tests/fake_cds.py)."""
 
 import builtins
 import errno
+import json
 
 import eccodes as ec
 import fake_cds
@@ -17,7 +18,7 @@ from skysqueezer import runner, service, store
 from skysqueezer.job import AreaSpec, JobSpec, OutputSpec, Point, TimeSpec
 from skysqueezer.planner import PlanError
 from skysqueezer.runner import create_job, run_foreground, status
-from skysqueezer.sources.cds import client
+from skysqueezer.sources.cds import client, output
 from skysqueezer.sources.cds import engine as cds_engine
 from skysqueezer.util import level_number
 
@@ -161,6 +162,29 @@ def test_overlapping_lead_times_are_refused(home, fast):
     assert st == "failed" and "lead times" in status(job)["error"] and fast.submissions == 0
 
 
+def test_forecasts_at_the_start_of_the_archive(home, fast, monkeypatch):
+    """The first hours would need forecasts started before the data begin: left out with a warning."""
+    results(monkeypatch, forecast)
+    s = cerra(home, ["1", "2", "3"])
+    s.time.start = s.time.end = "2019-01-01"  # the first year of the fixture
+    job, st = run(s)
+    assert st == "completed", status(job)["error"]
+    ds = xr.open_zarr(s.zarr_path)
+    assert list(pd.DatetimeIndex(ds.valid_time.values)) == list(pd.date_range("2019-01-01 01:00", "2019-01-01 23:00", freq="h"))
+    assert not ds.t2m.isnull().any() and "no forecast in the archive" in (job / "log.txt").read_text()
+
+
+@pytest.mark.parametrize("freq", ["none", "month"])
+def test_a_utc_offset_does_not_move_monthly_means(home, fast, monkeypatch, freq):
+    results(monkeypatch, monthly(0))
+    s = spec(home, dataset=MONTHLY, start="2020-01-01", end="2020-02-29", area=SMALL, variables=["2m_temperature"],
+             options={"product_type": ["monthly_averaged_reanalysis"]}, time={"freq": freq, "tz_offset": -5})
+    assert run(s)[1] == "completed"
+    check(s, "t2m", 167)
+    assert list(pd.DatetimeIndex(xr.open_zarr(s.zarr_path).valid_time.values)) == [pd.Timestamp("2020-01-01"),
+                                                                                     pd.Timestamp("2020-02-01")]
+
+
 def monthly(accumulated_at):
     def result(d, i):
         out = []
@@ -282,6 +306,39 @@ def test_disk_full_while_creating_the_store_resumes(home, fast, monkeypatch):
 
 
 @pytest.mark.parametrize("remove", ["cancel", "delete"])
+@pytest.mark.parametrize("owner", ["another job", "a script"])
+def test_requests_of_others_are_left_alone(home, fast, monkeypatch, remove, owner):
+    """A submission that never arrived, and the same request made by somebody else."""
+    async def down(self, *a):
+        raise client.CDSError("could not reach the Climate Data Store")
+
+    job = create_job(spec(home, end="2020-01-01", area=SMALL))
+    with monkeypatch.context() as m:
+        m.setattr(client.CDSClient, "submit", down)
+        assert run_foreground(job) == "failed"
+    assert ledger(job)[0]["state"] == "submitting"
+    fast.queue_delay = 1000
+    other = create_job(spec(home, end="2020-01-01", area=SMALL, name="other"))
+    real = cds_engine.Ledger.set
+
+    def pause(self, e, **kw):
+        real(self, e, **kw)
+        if kw.get("state") == "queued":
+            runner.set_control(other, action="pause")
+
+    with monkeypatch.context() as m:
+        m.setattr(cds_engine.Ledger, "set", pause)
+        assert run_foreground(other) == "paused"
+    if owner == "a script":  # no ledger names it, but it was made long after this submission
+        (other / "requests.json").unlink()
+        for j in fast.jobs.values():
+            j["created"] = "2099-01-01T00:00:00"
+    assert fast.active() == 1
+    runner.stop(job, "cancel") if remove == "cancel" else runner.delete(job)
+    assert fast.active() == 1
+
+
+@pytest.mark.parametrize("remove", ["cancel", "delete"])
 def test_an_unrecorded_submission_leaves_the_queue_too(home, fast, monkeypatch, remove):
     """The worker died between submitting and writing the ledger: cancelling or deleting the job finds the request."""
     fast.queue_delay = 1000
@@ -304,6 +361,36 @@ def test_an_unrecorded_submission_leaves_the_queue_too(home, fast, monkeypatch, 
     else:
         runner.delete(job)
     assert fast.active() == 0
+
+
+def test_a_job_begun_before_directions_were_sampled_keeps_its_statistic(home, fast, monkeypatch):
+    """Older versions averaged directions and codes: one store must not hold means and first values."""
+    monkeypatch.setitem(fake_cds.PARAMS, "soil_type", 43)
+    s = spec(home, variables=["soil_type"], start="2020-01-31", end="2020-02-01", area=SMALL, pack="month",
+             time={"freq": "day"})
+    real, legacy = cds_engine.CdsEngine._process_unit, lambda v: "sum" if v["step_type"] == "accum" else "mean"
+
+    def once(self, u, *a, **k):
+        r = real(self, u, *a, **k)
+        self.request_stop("pause")
+        return r
+
+    job = create_job(s)
+    with monkeypatch.context() as m:
+        m.setattr(output, "default_stat", legacy)
+        m.setattr(cds_engine.CdsEngine, "_process_unit", once)
+        assert run_foreground(job) == "paused"
+    saved = json.loads((job / "output.json").read_text())
+    for v in saved["variables"]:
+        del v["default_stat"]
+    (job / "output.json").write_text(json.dumps(saved))
+    assert run_foreground(job) == "completed", status(job)["error"]
+    ds = xr.open_zarr(s.zarr_path)
+    name, = ds.data_vars
+    lat, lon = np.meshgrid(ds.latitude, ds.longitude, indexing="ij")
+    for k, d in enumerate(pd.DatetimeIndex(ds.valid_time.values)):
+        mean = np.mean([value(43, t, lat, lon) for t in pd.date_range(d, periods=24, freq="h")], axis=0)
+        np.testing.assert_allclose(ds[name].values[k], mean, atol=1e-3)
 
 
 def test_bad_time_settings_are_refused(home, fast):

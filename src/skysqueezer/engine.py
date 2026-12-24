@@ -393,6 +393,9 @@ class Engine:
                     raise Fatal(f"cannot extend {path.name}: {problem}")
                 done = store.extend_repo(repo, plans, direction, self.job_id,
                                          memory_gb=self.spec.download.memory_gb, job_dir=self.dir)
+            for p in getattr(self, "plans", None) or [self.plan]:
+                if why := store.laid_out_differently(repo, p, whole=False):
+                    raise Fatal(why)
             # a store in another layout than the download's: the new period goes to a staging group first
             self.stage_group = store.STAGE if done.get("staged") and not done.get("merged") else None
             self.time_offset = 0 if self.stage_group else done["offset"]
@@ -422,9 +425,15 @@ class Engine:
             repo = store.create_repo(path, plan, self.job_id)
             self.save_state(units_done=[])
         else:
-            g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+            try:
+                g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+            except FileNotFoundError:
+                raise Fatal(f"{path} is an empty repository, left by a job that was killed while creating it: "
+                            "delete that folder, then resume") from None
             if g.attrs.get("edh_job_id") != self.job_id:
                 raise Fatal(f"{path} belongs to another job ({g.attrs.get('edh_job_id')}); choose another output name")
+            if why := store.laid_out_differently(repo, plan):
+                raise Fatal(why)
             self.log.info(f"resuming into {path}")
         return repo
 

@@ -436,11 +436,19 @@ def delete(job_dir: Path, outputs: bool = False) -> None:
             pass
     extends = bool(spec) and spec.output.target_mode == "extend"
     if extends:  # the store is another job's: only what this one left half done is taken back
+        from . import applog, store
+
+        try:  # an unreachable store is put right by the next job that extends it (``store.undo_abandoned``)
+            repo = store.open_repo(spec.icechunk_path) if spec.icechunk_path.is_dir() else None
+            if repo is not None and owned_store(spec.icechunk_path, job_dir.name, job_dir):
+                store.undo_extension(repo, job_dir.name)
+        except Exception as e:  # noqa: BLE001 - a damaged store: the job must be deletable all the same
+            applog.log.warning(f"could not take back the extension of {spec.icechunk_path}: {e}")
+    elif spec:
         from . import store
 
-        repo = store.open_repo(spec.icechunk_path) if spec.icechunk_path.is_dir() else None
-        if repo is not None and owned_store(spec.icechunk_path, job_dir.name, job_dir):
-            store.undo_extension(repo, job_dir.name)
+        for s in spec.stores():  # killed while it was creating them
+            shutil.rmtree(store.creating(s.icechunk_path, job_dir.name), ignore_errors=True)
     if outputs and spec and not extends:
         for p in (p for s in spec.stores() for p in (s.icechunk_path, s.zarr_path)):
             if p.exists() and owned_store(p, job_dir.name, job_dir):

@@ -87,6 +87,8 @@ def info(fp: str) -> dict:
 
 def calibrate(fp: str, used_on_portal: int) -> None:
     """Align the local estimate with the number shown on the EDH quota page right now."""
+    if int(used_on_portal) < 0:
+        raise ValueError("the number of requests used cannot be negative")
     month = month_key()
     with _locked() as data:
         e = _entry(data, fp, month)

@@ -4,7 +4,9 @@ forms left half filled."""
 import os
 import sys
 import threading
+import time
 
+import icechunk as ic
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,7 +17,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from skysqueezer import cli, engine, keys, launcher, quota, runner, service, sshconfig, store
+from skysqueezer import catalog, cli, engine, keys, launcher, quota, runner, service, sshconfig, store
 from skysqueezer.gui.app import box_edge, parse_points
 from skysqueezer.gui.auth import TokenMiddleware
 from skysqueezer.job import AreaSpec, DownloadSpec, JobSpec, OutputSpec, Point, TimeSpec
@@ -154,6 +156,57 @@ def test_a_store_cut_short_while_being_created_resumes(home, fake_edh, monkeypat
     check(fake_edh, s)
 
 
+def test_a_store_begun_with_other_statistics_is_not_continued(home, fake_edh, monkeypatch):
+    """As when a newer version changes a default: means and maxima never share an array."""
+    s = spec(fake_edh, home, time=TimeSpec("2019-11-12", "2019-12-05", "day"))
+    job = create_job(s)
+    real = engine.Engine._process_unit
+
+    def f(self, u, pool):
+        real(self, u, pool)
+        self.request_stop("pause")
+
+    with monkeypatch.context() as m:
+        m.setattr(engine.Engine, "_process_unit", f)
+        assert run_foreground(job) == "paused"
+    with monkeypatch.context() as m:
+        m.setattr(catalog.Variable, "default_stat", lambda self: "max")
+        assert run_foreground(job) == "failed"
+    assert "another version" in status(job)["error"]
+    assert run_foreground(job) == "completed"
+
+
+def test_two_jobs_with_one_name_started_together(home, fake_edh, monkeypatch):
+    """The second finds the store of the first when it gives its own the name: refused, and the first is untouched."""
+    s = spec(fake_edh, home)
+    second = create_job(s)
+    time.sleep(1.1)  # another job id
+    real, first = store._create_repo, []
+
+    def slow(path, plan, job_id):
+        if not first:
+            first.append(create_job(s))
+            assert run_foreground(first[0]) == "completed"
+        return real(path, plan, job_id)
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "_create_repo", slow)
+        assert run_foreground(second) == "failed"
+    assert "belongs to another job" in status(second)["error"]
+    assert not list((home / "out").glob(".*creating"))
+    runner.delete(second, outputs=True)
+    check(fake_edh, s)
+
+
+def test_an_empty_repository_is_explained(home, fake_edh):
+    """What older versions left when they were killed while creating a store."""
+    s = spec(fake_edh, home)
+    s.icechunk_path.parent.mkdir(parents=True)
+    ic.Repository.create(ic.local_filesystem_storage(str(s.icechunk_path)))
+    job = create_job(s)
+    assert run_foreground(job) == "failed" and "delete that folder" in status(job)["error"]
+
+
 @pytest.mark.parametrize("text", ["", "{", "[]", "null"])
 def test_a_damaged_state_file_does_not_hide_the_jobs(home, fake_edh, monkeypatch, text, capsys):
     job = create_job(spec(fake_edh, home))
@@ -220,10 +273,19 @@ def test_request_counts_survive_a_full_disk(home, monkeypatch):
 
 def test_command_line_mistakes_get_one_line(home, monkeypatch, capsys):
     (home / "bad.json").write_text('{"spec": {"dataset": "x", "variables": "2m_temperature"}}')
+    (home / "cut.json").write_text('{"spec": {"data')
+
+    def no_terminal(*a):
+        raise EOFError
+
+    monkeypatch.setattr(cli.getpass, "getpass", no_terminal)
     for args in (("status", "nope"), ("run", str(home / "bad.json")), ("run", str(home / "none.json")),
+                 ("run", str(home / "cut.json")), ("keys", "calibrate", "test", "-5"), ("keys", "add", "new", "--no-check"),
                  ("keys", "remove", "nope"), ("serve", "--port", "99999")):
         assert command(monkeypatch, *args) != 0, args
         assert "Traceback" not in capsys.readouterr().err, args
+    with pytest.raises(ValueError, match="not a valid JSON"):
+        JobSpec.load(home / "cut.json")
     assert [k.name for k in keys.list_keys()] == ["test"]
 
 

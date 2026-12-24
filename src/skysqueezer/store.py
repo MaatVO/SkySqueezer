@@ -75,18 +75,28 @@ def foreign_zarr(path: Path, job_id: str | None) -> bool:
     return not job_id or attrs.get("edh_job_id") != job_id
 
 
+def creating(path: Path, job_id: str) -> Path:
+    """Where the repository ``path`` is made before it gets its name."""
+    return path.with_name(f".{path.name}.{job_id}.creating")
+
+
 def create_repo(path: Path, plan: Plan, job_id: str) -> ic.Repository:
     """A new repository with the job's empty layout. It is made under another name and renamed once complete: a job
     stopped here (killed, disk full) finds no half-made repository when it resumes."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.creating")
+    tmp = creating(path, job_id)
     if tmp.exists():
         shutil.rmtree(tmp)
     try:
         _create_repo(tmp, plan, job_id)
-        if path.is_dir():
-            path.rmdir()  # empty, checked by the caller: Windows does not rename onto a folder
-        tmp.rename(path)
+        try:
+            if path.is_dir():
+                path.rmdir()  # empty, checked by the caller: Windows does not rename onto a folder
+            tmp.rename(path)
+        except OSError as e:
+            if job_of(path) not in (None, job_id):  # two jobs with one name, started together
+                raise RuntimeError(f"{path} belongs to another job ({job_of(path)}); choose another output name") from e
+            raise
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -322,6 +332,24 @@ def _cell_methods(plan: Plan, vp, stat: str) -> str | None:
     if out:
         return " ".join(out)
     return vp.var.attrs.get("cell_methods") if "cell_methods" in KEEP_ATTRS else None
+
+
+def laid_out_differently(repo: ic.Repository, plan: Plan, whole: bool = True) -> str | None:
+    """Why a job cannot go on writing into the store it began: a version of the app that lays it out in another way
+    (cells, times, default statistics) made it. ``whole`` False: an extended store, longer than the job's period."""
+    g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    what = None
+    for vp in plan.vars:
+        for stat, name in zip(vp.stats, vp.out_names):
+            if name not in g:
+                continue
+            want, skip = tuple(plan.out_shape(vp)), 0 if whole or vp.var.kind == "static" else 1
+            if tuple(g[name].shape)[skip:] != want[skip:]:
+                what = "other cells or times"
+            elif stat != "none" and g[name].attrs.get("cell_methods") != _cell_methods(plan, vp, stat):
+                what = f"another statistic of {name} ({g[name].attrs.get('cell_methods')})"
+    return what and (f"this job was begun by another version of SkySqueezer, which stored {what}: it cannot be "
+                     "continued without mixing the two. Clone it and start it again under another name")
 
 
 def _write_vars(g: zarr.Group, plan: Plan) -> None:

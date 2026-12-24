@@ -311,7 +311,9 @@ class JobSpec:
     def load(cls, path: str | Path) -> "JobSpec":
         d = read_json(path)
         if d is None:
-            raise FileNotFoundError(path)
+            if Path(path).exists():
+                raise ValueError(f"{path} is not a valid JSON file")
+            raise FileNotFoundError(f"{path} does not exist")
         return cls.parse(d)
 
     @classmethod

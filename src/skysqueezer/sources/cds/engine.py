@@ -30,6 +30,7 @@ import shutil
 import signal
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +59,7 @@ DOWNLOADS = 2  # result files downloaded at once
 RETRY_WAIT = 30.0  # seconds before a failed download is tried again
 DOWNLOAD_ATTEMPTS = 5  # failed downloads of one result before it is asked for again (a new link)
 RELINKS = 2  # new links asked for one result before its download failures stop the job
+SENT_BEFORE, SENT_AFTER = -120, 900  # s: a CDS job made this long around a submission can be its (clocks differ, retries)
 SHAPES_CHECKED = 12  # costing calls per plan at most (one per distinct request size)
 SLAB_SHARE = 6  # one slab of source steps may use this share of the memory budget (decoding, cutting and
 # reducing hold a few copies of it)
@@ -148,10 +150,33 @@ class Ledger:
         return out
 
 
-async def find_submission(c: CDSClient, dataset: str, inputs: dict, known: set, jobs: list) -> str | None:
-    """The CDS job of a request whose submission was cut short before the ledger was written."""
+def claimed_elsewhere(job_dir: Path) -> set[str]:
+    """The CDS jobs that the other jobs of this jobs folder have in their ledgers."""
+    out = set()
+    for p in Path(job_dir).resolve().parent.glob("*/requests.json"):
+        if p.parent.name != Path(job_dir).name:
+            out |= {e["job_id"] for e in Ledger(p).entries if e.get("job_id")}
+    return out
+
+
+def _utc(text) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+async def find_submission(c: CDSClient, dataset: str, e: dict, known: set, jobs: list) -> str | None:
+    """The CDS job of request ``e``, whose submission was cut short before the ledger was written. The account can
+    have others asking for the same (another job, a script): only one made when this one was sent counts, and
+    ``known`` holds those that belong to somebody else."""
+    inputs, sent = e["inputs"], _utc(e.get("submitted_at"))
     for j in jobs:
         if j.get("processID") != dataset or j["jobID"] in known:
+            continue
+        made = _utc(j.get("created"))
+        if sent is None or made is None or not SENT_BEFORE <= (made - sent).total_seconds() <= SENT_AFTER:
             continue
         try:
             full = await c.job(j["jobID"], request=True)
@@ -178,11 +203,11 @@ def dismiss_waiting(job_dir: Path) -> int:
     async def go():
         async with CDSClient(key.secret, retries=2) as c:
             jobs = await c.jobs(limit=100, max_pages=2) if any(e["state"] == "submitting" for e in waiting) else []
-            known = {e["job_id"] for e in led.entries if e.get("job_id")}
+            known = {e["job_id"] for e in led.entries if e.get("job_id")} | claimed_elsewhere(job_dir)
             for e in waiting:
                 try:
                     job = e.get("job_id") if e["state"] == "queued" else \
-                        await find_submission(c, led.dataset, e["inputs"], known, jobs)
+                        await find_submission(c, led.dataset, e, known, jobs)
                     if job:
                         known.add(job)
                         await c.delete(job)
@@ -293,6 +318,9 @@ class CdsEngine(Engine):
                 if repos[-1] is None and not self._exported(tag, x):
                     raise Fatal(f"{x.icechunk_path} is missing: the job cannot continue (delete it and start again)")
             self.repo, self.copy_repo = (*repos, None)[:2]
+            for p, repo in zip(store_plans(self.output), repos):
+                if repo is not None and (why := store.laid_out_differently(repo, p)):
+                    raise Fatal(why)
         else:
             for x in spec.stores():
                 if x.icechunk_path.exists() and any(x.icechunk_path.iterdir()):
@@ -499,9 +527,9 @@ class CdsEngine(Engine):
             if not pending:
                 return
             jobs = await c.jobs(limit=100, max_pages=2)
-            known = {e["job_id"] for e in led.entries if e.get("job_id")}
+            known = {e["job_id"] for e in led.entries if e.get("job_id")} | claimed_elsewhere(self.dir)
             for e in pending:
-                found = await find_submission(c, led.dataset, e["inputs"], known, jobs)
+                found = await find_submission(c, led.dataset, e, known, jobs)
                 if found:
                     known.add(found)
                     led.set(e, state="queued", job_id=found)
@@ -605,6 +633,9 @@ class CdsEngine(Engine):
                     led.set(e, state="failed", error=str(err)[:500])
                     fatal(f"request {e['index'] + 1} refused by the CDS: {err}")
                     break
+                except AuthError:  # refused (key, licence): nothing was queued
+                    led.set(e, state="planned")
+                    raise
                 led.set(e, state="queued", job_id=j["jobID"], status=j.get("status"))
                 stats["submitted"] += 1
                 active += 1

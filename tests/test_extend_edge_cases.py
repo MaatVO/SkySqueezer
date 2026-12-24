@@ -4,6 +4,7 @@ taken back when the unfinished job is deleted."""
 import copy
 import json
 import shutil
+import time
 
 import numpy as np
 import pandas as pd
@@ -162,6 +163,7 @@ def test_an_extension_whose_job_is_gone_does_not_block_the_store(home, fake_edh,
         (home / "away").rename(base.icechunk_path)
     else:
         shutil.rmtree(job)
+    time.sleep(1.1)  # job ids hold the second: the new job must not get the id of the removed one
     new = create_job(extension(base, AFTER))
     if how == "other machine":  # the job may well be there
         assert run_foreground(new) == "failed" and "not finished" in status(new)["error"]
@@ -170,6 +172,17 @@ def test_an_extension_whose_job_is_gone_does_not_block_the_store(home, fake_edh,
     check(fake_edh, base, BASE, AFTER)
     rec = opened(base)["icechunk"].attrs["edh_extensions"][new.name]
     assert rec["finished"] and "job_dir" not in rec and "host" not in rec
+
+
+def test_a_job_that_extends_a_damaged_store_can_be_deleted(home, fake_edh, monkeypatch):
+    base = spec(fake_edh, home)
+    run(base)
+    job = stopped(monkeypatch, extension(base, AFTER))
+    for p in base.icechunk_path.rglob("*"):
+        if p.is_file():
+            p.write_bytes(b"x")
+    runner.delete(job)
+    assert not job.exists()
 
 
 def test_minus_180_and_180_are_the_same_meridian(home, fake_edh):

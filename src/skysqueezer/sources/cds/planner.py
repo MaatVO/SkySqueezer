@@ -24,6 +24,7 @@ The size of a request does not depend on the memory of the machine: the processo
 ``CdsSpec.pack = "month"`` keeps one month per request instead (ECMWF's general advice for tape-archived data).
 """
 
+import copy
 import math
 import re
 from dataclasses import dataclass, field
@@ -174,6 +175,10 @@ class CdsPlan:
 
     def __post_init__(self):
         s, d = self.spec, self.desc
+        if d["time"]["kind"] in ("ym", "y") and s.time.tz_offset:  # a month of UTC days, whatever the local time
+            s = self.spec = copy.deepcopy(s)
+            s.time.tz_offset = 0
+            self.warnings.append("the UTC offset is ignored: this dataset holds whole months or years")
         if d.get("tier") == "table":
             raise PlanError("in-situ observation tables cannot be converted to a gridded store")
         self.dataset = s.dataset
@@ -399,9 +404,24 @@ class CdsPlan:
             have = allowed(self.table, {**base, "time": [h]}).get("leadtime_hour") if self.table else None
             ok[h] = {int(x) for x in have if str(x).isdigit()} if have is not None else set(self.leads)
         pairs = sorted((t + pd.Timedelta(hours=n), t) for t in inits for n in self.leads if n in ok[f"{t:%H:%M}"])
+        # the data are listed by the start of the forecasts: none before the archive begins, so its first hours are not
+        # there, and the last ones reach past its end
+        (first, last), years = self._coverage(), set(self.desc["time"].get("years") or [])
+        if listed := set((allowed(self.table, base) if self.table else {}).get("year") or []):
+            years = years & listed or listed
+        there = [(a, b) for a, b in pairs if (first is None or b >= first) and (last is None or b <= last)
+                 and (not years or str(b.year) in years)]
+        self.not_made = pd.DatetimeIndex(sorted({a for a, _ in pairs} - {a for a, _ in there}))
+        pairs = there
         if not pairs:
             raise PlanError(f"no forecast has the lead times {self.leads}")
         return pd.DatetimeIndex([a for a, _ in pairs]), pd.DatetimeIndex([b for _, b in pairs])
+
+    def _coverage(self) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+        """The first instant and the end of the last day the catalogue lists."""
+        a, b = (pd.Timestamp(self.desc[k]) if self.desc.get(k) else None for k in ("start", "end"))
+        a, b = (x.tz_localize(None) if x is not None and x.tzinfo else x for x in (a, b))
+        return a, None if b is None else b + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
 
     def _instants(self) -> pd.DatetimeIndex | None:
         """Every UTC instant the job needs (None for datasets without a time selection)."""
@@ -440,6 +460,13 @@ class CdsPlan:
                 inst, init = self._forecast_times(inst)
             keep = np.asarray((inst + off >= start) & (inst + off < end))
             inst, init = inst[keep], init[keep]
+            if self.leads:
+                if not len(inst):
+                    raise PlanError("no data in the selected period")
+                gone = self.not_made[(self.not_made + off >= start) & (self.not_made + off < end)]
+                if len(gone):
+                    self.warnings.append(f"no forecast in the archive gives {len(gone)} of the hours asked for "
+                                         f"({str(gone[0])[:16]} .. {str(gone[-1])[:16]} UTC): they are left out")
             if inst.has_duplicates:
                 raise PlanError(f"the lead times {', '.join(map(str, self.leads))} h of successive forecasts give the same "
                                 "times twice, and a store holds one value per time: choose fewer (forecasts started every "
@@ -458,18 +485,11 @@ class CdsPlan:
                 keep = pd.Series(range(len(inst))).groupby(lab.values).first().values
                 inst = inst[keep]
         # the catalogue's coverage
-        cov0 = pd.Timestamp(self.desc.get("start")) if self.desc.get("start") else None
-        cov1 = pd.Timestamp(self.desc.get("end")) if self.desc.get("end") else None
-        if cov0 is not None:
-            cov0 = cov0.tz_localize(None) if cov0.tzinfo else cov0
-        if cov1 is not None:
-            cov1 = cov1.tz_localize(None) if cov1.tzinfo else cov1
-            cov1 = cov1 + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
-        self.cov0, self.cov1 = cov0, cov1
+        cov0, cov1 = self.cov0, self.cov1 = self._coverage()
         n = len(inst)
         if cov0 is not None:
             inst = inst[inst >= cov0]
-        if cov1 is not None:
+        if cov1 is not None and not self.leads:
             inst = inst[inst <= cov1]
         if self.frozen:
             inst = inst[(inst >= pd.Timestamp(self.frozen[0])) & (inst <= pd.Timestamp(self.frozen[1]))]

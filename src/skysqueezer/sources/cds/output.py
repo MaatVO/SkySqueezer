@@ -313,7 +313,7 @@ class CdsOutput:
                 stats = ["none"]
             else:
                 stats = (t.stats.get(v["form_name"]) if v.get("form_name") else None) or t.stats.get(v["name"]) \
-                    or [default_stat(v)]
+                    or [v.get("default_stat") or default_stat(v)]
                 stats = list(dict.fromkeys(stats))
                 bad = [s for s in stats if s not in STATS]
                 if bad:
@@ -508,6 +508,7 @@ class CdsOutput:
         np.savez(tmp, lat=self.grid.lat, lon=self.grid.lon)
         os.replace(tmp, job_dir / "grid.npz")
         instants, bounds = self.timeline_args
+        variables = [{**v, "default_stat": v.get("default_stat") or default_stat(v)} for v in variables]
         write_json_atomic(job_dir / "output.json",
                           {"grid_kind": self.grid.kind, "grid_attrs": self.grid.attrs, "variables": variables,
                            "instants": instants, "bounds": bounds, "levels": self.file_levels,
@@ -525,6 +526,8 @@ class CdsOutput:
             return None
         d = json.loads(p.read_text())
         arr = np.load(g)
+        for v in d["variables"]:  # jobs begun before this was recorded averaged directions and codes: stay with it
+            v.setdefault("default_stat", "sum" if v["step_type"] == "accum" else "mean")
         out = cls(plan, Grid(d["grid_kind"], arr["lat"], arr["lon"], d.get("grid_attrs") or {}), d["variables"],
                   instants=d.get("instants"), bounds=d.get("bounds"), levels=d.get("levels"),
                   level_attrs=d.get("level_attrs"))

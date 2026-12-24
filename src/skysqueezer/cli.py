@@ -180,7 +180,10 @@ def _main(argv=None):
         elif a.kcmd == "add":
             src = sources.get(a.source)
             print(f"Get a {src.title} API key at: {src.key_url}")
-            secret = getpass.getpass("API key: ")
+            try:
+                secret = getpass.getpass("API key: ")
+            except EOFError:
+                sys.exit("sks-dl: no key given")
             if not a.no_check:
                 ok, msg = asyncio.run(keys.validate(secret, src.id))
                 print(msg)
@@ -369,6 +372,7 @@ def _main(argv=None):
             repo = store.open_repo(x.icechunk_path)
             if repo is None:
                 sys.exit(f"no Icechunk repository at {x.icechunk_path}")
+            store.undo_abandoned(repo)
             other = store.unfinished_extension(repo)
             if other:
                 sys.exit(f"{x.icechunk_path} is being extended by job {other}, which is not finished: resume or "
