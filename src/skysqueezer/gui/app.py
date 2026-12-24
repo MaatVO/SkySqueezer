@@ -1039,7 +1039,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                 <div class="text-body2">{{ props.row.dataset }}</div>
                                 <div class="edh-mono text-caption edh-muted">{{ props.row.ds_id }}</div>
                               </q-td>""")
-                            with ui.row().classes("items-center gap-2") as level_row:
+                            with ui.row().classes("w-full items-center gap-2") as level_row:
                                 level_select = ui.select([], multiple=True, label="Pressure levels (hPa)").props(
                                     "use-chips dense outlined").classes("w-[28rem] max-w-full")
                                 ui.button("All", on_click=lambda: level_select.set_value(list(level_select.options))).props("flat dense")
@@ -2697,7 +2697,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 kpi("Fields", f"{s['fields']:,}", "variables × levels × time steps", help=HELP_FIELDS)
                 kpi("Time steps", f"{s['steps']:,}" if s["steps"] else "—", "requested from the CDS")
             if s["first"]:
-                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}")
+                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}" + (" (UTC)" if f["tz_offset"] else ""))
             kv("Area", "N {} · W {} · S {} · E {}".format(*s["area"]) if s["area"] else
                "whole domain (cut after download)" if f["mode"] != "global" else "global")
             kv("Grid", s["grid"].split("/")[0] + "°" if s["grid"] else "native")
@@ -2836,7 +2836,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     f"at {human_bytes(est['throughput'])}/s" if est["eta_s"] else "measure on a sample",
                     help=HELP_ETA)
             if s["first"]:
-                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}")
+                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}" + (f" (UTC{o:+d})" if (o := int(f["tz_offset"] or 0)) else ""))
             kv("Grid", " × ".join(map(str, s["space"])) + (" points" if f["mode"] == "points" else ""),
                help=HELP_GRID)
             regrid_kv(plan)
