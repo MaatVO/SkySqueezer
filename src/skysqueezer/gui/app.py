@@ -417,6 +417,18 @@ def parse_points(text: str) -> list[Point]:
     return pts
 
 
+def continue_from(store_: dict, f: dict) -> dict:
+    """The form's period moved to follow (forward) or precede (backward) a store: the edge that touches it is set,
+    the other one only when it would be on the wrong side."""
+    if f.get("extend_direction") == "backward":
+        t = datetime.fromisoformat(store_["prev_end"])
+        out = {"end": f"{t:%Y-%m-%d}", "end_hour": t.hour}
+        return out if str(f["start"]) <= out["end"] else {**out, "start": out["end"], "start_hour": 0}
+    t = datetime.fromisoformat(store_["next_start"])
+    out = {"start": f"{t:%Y-%m-%d}", "start_hour": t.hour}
+    return out if str(f["end"]) >= out["start"] else {**out, "end": out["start"], "end_hour": 23}
+
+
 def box_edge(f: dict, side: str) -> float:
     """One edge of the box. An emptied field is not 0: it would ask for another area than the one meant."""
     if f[side] in (None, ""):
@@ -1191,7 +1203,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                             with ui.row().classes("w-full items-center gap-4"):
                                 ui.label("Extension direction:").classes("text-caption text-weight-medium")
                                 ui.radio({"forward": "Forward (After / Future)", "backward": "Backward (Before / Past)"}).bind_value(
-                                    f, "extend_direction").props("inline")
+                                    f, "extend_direction").on_value_change(lambda: suggest_period()).props("inline")
                             extend_msg = ui.markdown().classes("text-caption edh-muted")
                             extend_alert = ui.card().classes("w-full bg-red-950/40 border border-red-500/50 p-3 rounded text-red-200 text-caption")
                             extend_alert.set_visibility(False)
@@ -2375,17 +2387,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 if k_ in a_spec:
                     f[k_] = a_spec[k_]
 
-        import pandas as pd
-        if f.get("extend_direction") == "forward":
-            next_start = pd.to_datetime(res["next_start"])
-            f["start"] = next_start.strftime("%Y-%m-%d")
-            f["start_hour"] = next_start.hour
-        elif f.get("extend_direction") == "backward":
-            prev_end = pd.to_datetime(res["prev_end"])
-            f["end"] = prev_end.strftime("%Y-%m-%d")
-            f["end_hour"] = prev_end.hour
-
+        ctx["extend"] = {"store": p, **{k: res[k] for k in ("next_start", "prev_end")}}
+        suggest_period()
         later(schedule_plan)
+
+    def suggest_period():
+        """Go on where the inspected store ends (or, backward, begins)."""
+        if (ctx.get("extend") or {}).get("store") == (f.get("target_store") or "").strip() != "":
+            f.update(continue_from(ctx["extend"], f))
 
     def rec_of() -> tuple:
         """The recommended chunk layout and why; ("auto", "") until a plan has one."""

@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from skysqueezer import catalog, cli, engine, keys, launcher, quota, runner, service, sshconfig, store
-from skysqueezer.gui.app import box_edge, parse_points
+from skysqueezer.gui.app import box_edge, continue_from, parse_points
 from skysqueezer.gui.auth import TokenMiddleware
 from skysqueezer.job import AreaSpec, DownloadSpec, JobSpec, OutputSpec, Point, TimeSpec
 from skysqueezer.runner import create_job, run_foreground, status
@@ -341,6 +341,17 @@ def test_a_file_as_output_directory(home, fake_edh):
     assert runner.list_jobs() == []
 
 
+def test_the_period_follows_the_store():
+    ext = {"next_start": "2020-01-04T00:00:00", "prev_end": "2019-12-31T23:00:00"}
+    f = {"start": "2020-01-04", "end": "2020-01-31", "extend_direction": "forward"}
+    assert continue_from(ext, f) == {"start": "2020-01-04", "start_hour": 0}
+    f["extend_direction"] = "backward"
+    assert continue_from(ext, f) == {"end": "2019-12-31", "end_hour": 23, "start": "2019-12-31", "start_hour": 0}
+    assert continue_from(ext, {**f, "start": "2019-12-01"}) == {"end": "2019-12-31", "end_hour": 23}
+    assert continue_from(ext, {"start": "2019-01-01", "end": "2019-01-02"}) == {
+        "start": "2020-01-04", "start_hour": 0, "end": "2020-01-04", "end_hour": 23}
+
+
 def test_the_token_guards_pages_and_websockets():
     async def ws(socket):
         await socket.accept()
@@ -351,6 +362,8 @@ def test_the_token_guards_pages_and_websockets():
     app.add_middleware(TokenMiddleware, token="secret")
     c = TestClient(app, base_url="http://localhost:8765")
     assert c.get("/").status_code == 401 and c.get("/?token=no").status_code == 401
+    assert c.get("/?token=%C3%A9").status_code == 401
+    assert c.get("/", headers={"cookie": b"edh_token_8765=\xc3\xa9"}).status_code == 401
     with pytest.raises(WebSocketDisconnect), c.websocket_connect("ws://localhost:8765/_nicegui_ws/x"):
         pass
     assert c.get("/?token=secret").text == "page"

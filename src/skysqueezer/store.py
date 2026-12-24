@@ -769,6 +769,22 @@ def check_extension(repo: ic.Repository, plan: "Plan | list[Plan]", direction: s
     return _left_behind(g, plan)
 
 
+def extension_gap(repo: ic.Repository, plan: Plan, direction: str) -> str | None:
+    """What to say when periods are missing between the store and the new ones."""
+    vt = zarr.open_group(repo.readonly_session("main").store, mode="r")["valid_time"]
+    unit, _, origin = vt.attrs.get("units", "").partition(" since ")
+    old = pd.Timestamp(origin) + pd.to_timedelta(vt[:], unit="min" if unit == "minutes" else "h")
+    a, b = (old, plan.labels) if direction == "forward" else (plan.labels, old)
+    axis = a if len(a) > 1 else b
+    step = axis[1] - axis[0] if len(axis) > 1 else pd.Timedelta(hours=1)
+    t = plan.spec.time
+    follows = pd.Timestamp(_next_periods(a[0], a[-1], step, {"freq": t.freq, "hours": t.hours})["next_start"])
+    if b[0] <= follows:
+        return None
+    return (f"the store will have a gap: nothing between {str(a[-1])[:16]} and {str(b[0])[:16]} (these times are left "
+            "out, not filled with missing values)")
+
+
 def _left_behind(g: zarr.Group, plans: "list[Plan]") -> str | None:
     """Every variable along time must grow together: one left out would no longer fit the time axis."""
     new = {n for p in plans for vp in p.vars for n in vp.out_names}

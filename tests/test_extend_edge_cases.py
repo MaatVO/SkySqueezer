@@ -12,7 +12,7 @@ import pytest
 import xarray as xr
 import zarr
 
-from skysqueezer import cli, engine, runner, store
+from skysqueezer import cli, engine, runner, service, store
 from skysqueezer.job import AreaSpec, DownloadSpec, JobSpec, OutputSpec, PartSpec, TimeSpec, resolve_names
 from skysqueezer.runner import create_job, run_foreground, status
 
@@ -172,6 +172,24 @@ def test_an_extension_whose_job_is_gone_does_not_block_the_store(home, fake_edh,
     check(fake_edh, base, BASE, AFTER)
     rec = opened(base)["icechunk"].attrs["edh_extensions"][new.name]
     assert rec["finished"] and "job_dir" not in rec and "host" not in rec
+
+
+def test_the_plan_says_what_an_extension_would_do(home, fake_edh):
+    """The form learns before the launch that a period overlaps the store, and is told about gaps."""
+    base = spec(fake_edh, home)
+    run(base)
+    service.dataset_load({"url": fake_edh.url}, "test")
+
+    def plan(days, direction="forward"):
+        return service.plan(extension(base, days, direction).to_dict(), 8, False)
+
+    assert "repeat times" in plan(("2019-11-23", "2019-11-30"))["error"]
+    assert "repeat times" in plan(AFTER, "backward")["error"]
+    for days, direction, gap in ((AFTER, "forward", 0), (BEFORE, "backward", 0), (LATER, "forward", 1),
+                                 (("2019-11-10", "2019-11-12"), "backward", 1)):
+        r = plan(days, direction)
+        assert r["ok"], r.get("error")
+        assert sum("gap" in w for w in r["summary"]["warnings"]) == gap, (days, direction)
 
 
 def test_a_job_that_extends_a_damaged_store_can_be_deleted(home, fake_edh, monkeypatch):

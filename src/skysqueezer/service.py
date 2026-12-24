@@ -517,6 +517,9 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
     why = store.parts_compatible(plans)
     if why:
         return {"ok": False, "error": f"these datasets cannot share one store: {why}"}
+    why, warnings = _extension_check(plans)
+    if why:
+        return {"ok": False, "error": why}
     rec = chunking.recommend(plans[0])
     if follow:
         for p in plans:
@@ -533,7 +536,8 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
     smp0 = smp0 if smp0 and smp0.get("dataset") == p0.ds.url else None
     k = _key(s.download.key)
     n_requests = sum(p.n_requests for p in plans)
-    return {"ok": True, "summary": combined_summary(plans), "rec": list(rec), "layout": o.chunk_layout,
+    summary = combined_summary(plans)
+    return {"ok": True, "summary": {**summary, "warnings": [*summary["warnings"], *warnings]}, "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p0), "est": _merge_est(ests), "shards": _shards(p0),
             "struct": _merge_struct(structs),
             **_copy(plans, _disk(plans, sum(e["zarr"] for e in ests), sum(e["download"] for e in ests))),
@@ -547,6 +551,20 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
                        "outputs": [n for vp in p.vars for n in vp.out_names],
                        "first": str(p.labels[0]) if p.n_periods else None,
                        "last": str(p.labels[-1]) if p.n_periods else None} for p in plans]}
+
+
+def _extension_check(plans: list) -> tuple[str | None, list[str]]:
+    """Why the plans of a job cannot extend its store, before it is launched, and warnings (a gap they leave)."""
+    o = plans[0].spec.output
+    if o.target_mode != "extend" or not o.target_store:
+        return None, []
+    path = plans[0].spec.icechunk_path
+    repo = store.open_repo(path) if path.is_dir() else None
+    if repo is None:
+        return f"{path} is not an Icechunk repository", []
+    why = store.check_extension(repo, plans, o.extend_direction)
+    gap = None if why else store.extension_gap(repo, plans[0], o.extend_direction)
+    return why, [gap] if gap else []
 
 
 def plan(spec: dict, connections: int, follow: bool) -> dict:
@@ -564,6 +582,9 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
         return {"ok": False, "error": str(e)}
     except NETWORK_ERRORS as e:
         return {"ok": False, "error": f"the data source cannot be reached: {e or type(e).__name__}"}
+    why, warnings = _extension_check([p])
+    if why:
+        return {"ok": False, "error": why}
     rec = chunking.recommend(p)
     if follow:
         p.spec.output.chunk_layout = rec[0]
@@ -574,7 +595,8 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
     o = p.spec.output
     shards = _shards(p)
     k = None if p.ds.arco else _key((spec.get("download") or {}).get("key"))
-    return {"ok": True, "summary": p.summary(), "rec": list(rec), "layout": o.chunk_layout,
+    summary = p.summary()
+    return {"ok": True, "summary": {**summary, "warnings": [*summary["warnings"], *warnings]}, "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p), "est": est, "shards": shards,
             "struct": structure.describe(p, chunking.compression_ratio(p), est.get("ratios")),
             **_copy(p, _disk(p, est["zarr"], est["download"])),
