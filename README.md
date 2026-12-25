@@ -310,7 +310,7 @@ Select your preferred output format and configure:
 
 Start the download and monitor its progress through the **Jobs** tab.
 
-You can pause, resume, cancel or adjust the parallel connections of a running job.
+You can pause, resume, cancel or adjust the parallel connections of a running job. **Max workers** limits the CPU cores a job may use (running or paused), for servers shared with other work.
 
 Jobs remain available when you reconnect to the application.
 
@@ -527,6 +527,10 @@ sks-dl pause ID
 sks-dl resume ID
 
 sks-dl resume ID --connections 8
+
+sks-dl resume ID --max-workers 4
+
+sks-dl workers ID 4
 
 sks-dl cancel ID
 
@@ -810,7 +814,7 @@ This prevents the application from performing uncached metadata requests, making
 - CDS results stay available for a limited time (a few days). A job paused for longer requests them again, which is usually served by the CDS cache.
 - CDS time-series datasets, in-situ tables and NetCDF files that are not a grid are saved as delivered files, not converted to Zarr.
 - API quota tracking is maintained locally and cannot automatically account for requests made by external applications.
-- The desktop application requires SSH access to remote servers. The remote environment requires Python 3.12 or newer, with `uv` used when available or `python3 -m venv` as a fallback.
+- The desktop application requires SSH access to remote servers. The remote environment needs no admin rights or installed packages: the app uses the server's `uv`, or puts its own copy in `~/.local/share/sks-dl/bin` (which also brings Python 3.12), with `python3 -m venv` as a last fallback.
 
 ## Logs
 

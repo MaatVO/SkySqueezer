@@ -469,7 +469,7 @@ def _connect_form(on_connected, open_local):
             dialog("Set up the server",
                    "The server needs a Python environment for the downloads (numpy, zarr, icechunk …, about "
                    "300 MB from PyPI, once). Only the app's code is sent afterwards (a few hundred KB, when it "
-                   "changes). It is created in `~/.local/share/sks-dl` and uses `uv` if the server has it.",
+                   "changes). It is created in `~/.local/share/sks-dl` with `uv` (fetched there if the server has none): no admin rights needed.",
                    [("Set up and connect", lambda: later(lambda: connect(True)))])
             return
         except remote.SetupFailed as e:

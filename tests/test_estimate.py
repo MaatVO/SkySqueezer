@@ -133,3 +133,24 @@ def test_rewritten_chunks_are_pruned(home, fake_edh):
     repo, g = main_group(s)
     assert not any(x.message.startswith("unit ") for x in repo.ancestry(branch="main"))  # old versions freed
     assert np.isfinite(g["t2m"][:]).all()
+
+
+def test_the_explanation_matches_the_estimates():
+    from types import SimpleNamespace as NS
+    from xml.etree import ElementTree
+
+    from skysqueezer import chunking, planner, sample
+    from skysqueezer.gui import summary_help as h
+    from skysqueezer.job import OutputSpec
+
+    def ratio(freq):
+        return chunking.compression_ratio(NS(spec=NS(output=OutputSpec(), time=NS(freq=freq))))
+
+    assert (h.DOWNLOAD, h.HOURLY, h.DAILY) == (planner.DEFAULT_COMPRESSION, ratio("none"), ratio("day"))
+    assert h.SAMPLED == sample.DEFAULT_REQUESTS
+    for source in ("edh", "cds"):
+        figs = [f for _, fs in h.sections(source, {"summary": {"requests": 1234}}) for f in fs]
+        assert any("1,234 requests" in f.caption for f in figs)
+        assert h.sections(source)  # before there is a plan
+        for f in figs:
+            ElementTree.fromstring(f.drawing)  # well formed

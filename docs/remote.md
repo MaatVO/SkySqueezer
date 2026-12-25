@@ -20,11 +20,15 @@ aliases, users, ports, identity files, certificates and `ProxyJump` work as they
 
 ## The environment on the server
 
-The server needs Python 3.12 or newer. Everything else is set up by the app:
+The server needs nothing installed and no admin rights, only internet access (PyPI, and GitHub for uv).
+Everything is set up by the app, inside `~/.local/share/sks-dl`:
 
 1. **A virtual environment** in `~/.local/share/sks-dl/venv-<deps id>`, where the id is a hash of the dependency
-   list. It is created once, with `uv` when the server has it, otherwise `python3 -m venv` and `pip`. It needs
-   internet access on the server, and the app asks before creating it. A new dependency list gets a new
+   list. It is created once with `uv`: the server's own when it has one, otherwise the app puts the static `uv`
+   binary in `~/.local/share/sks-dl/bin` (downloaded by the server, or sent from your computer over SFTP when
+   the server cannot reach GitHub). `uv` brings its own Python 3.12 when the server has none, and needs no
+   `python3-venv`/`ensurepip`. Only when `uv` cannot be had at all does the app use `python3 -m venv` and
+   `pip`. The app asks before creating it. A new dependency list gets a new
    environment; an old one is not touched.
 2. **The code** as a small zip, `agent/<build id>.zip` ([bundle.py](../src/skysqueezer/bundle.py)): the app's
    Python files, a few hundred KB. The build id is a hash of the content, so the zip is uploaded only when your

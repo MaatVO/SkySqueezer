@@ -15,7 +15,7 @@ The GUI only builds it and the engine only reads it, so a job file made on one m
 | `time` | `start`, `end`, `start_hour`, `end_hour`, `freq` (`none`, `hours`, `day`, `month`, `year`), `hours`, `tz_offset`, `stats` per variable |
 | `area` | `mode` (`global`, `bbox`, `points`), `west`, `south`, `east`, `north`, `points`, `lon_convention` |
 | `output` | `directory`, `name`, `export_zarr`, `keep_icechunk`, chunk layout and sizes, `dtype`, `compressor`, `clevel`, `shuffle`, sharding, `keepbits`, `extra_attrs`, `target_mode` (`create` or `extend`) |
-| `download` | `key` (a key **name**), `connections`, `max_spool_gb`, `min_free_gb`, `quota_safety`, `wait_for_quota`, `memory_gb` |
+| `download` | `key` (a key **name**), `connections`, `max_spool_gb`, `min_free_gb`, `quota_safety`, `wait_for_quota`, `memory_gb`, `max_workers` |
 | `cds` | `grid`, `options` (other form fields), `max_inflight`, `pack` (`auto` or `month`), `max_request_gb` |
 
 The job file never contains an API key, only the key's name. Unknown fields are ignored and missing ones take
@@ -29,7 +29,7 @@ Each job lives in `<data>/jobs/<id>/` (`~/.local/share/sks-dl/jobs/` by default)
 |---|---|---|
 | `job.json` | `runner.create_job` | The spec, the job id and its creation time |
 | `state.json` | the worker | Status, progress, completed units, rates, the current activity, errors |
-| `control.json` | the UI and CLI | Requests to the worker: `connections`, `max_inflight`, `action` (`pause`, `cancel`) |
+| `control.json` | the UI and CLI | Requests to the worker: `connections`, `max_workers`, `max_inflight`, `action` (`pause`, `cancel`) |
 | `log.txt` | the worker | The job's log (the job card's **Log**, `sks-dl log ID`) |
 | `worker.out` | the worker | Standard output and errors of the process (useful if it dies before logging) |
 | `run.lock`, `launch.lock` | runner | One worker per job, even after two clicks on Resume |
@@ -72,6 +72,13 @@ Active states are `starting`, `running`, `waiting_quota` and `exporting`. A job 
 - **Pause** and **Cancel** write `action` into `control.json`. The worker checks it between steps and stops after
   the unit it is processing, so the repository is always at a unit boundary.
 - **Connections** (Earth Data Hub) and **Queue** (CDS) also go through `control.json` and apply while the job runs.
+- **Max workers** limits the CPU cores the whole job may use, for a machine shared with other work. Set it in the
+  form (Download settings), on the job card, or with `sks-dl workers ID N`; a running job follows within seconds, a
+  stopped one starts with it when resumed. On Linux every thread of the worker is bound to N cores
+  ([cpulimit.py](../src/skysqueezer/cpulimit.py)), the least busy ones when the limit is set, so the libraries'
+  own threads are covered too, in every step including the final rechunk. On macOS and Windows only the size of the
+  thread pools is limited, when the job starts. It is separate from **Connections**, which are downloads in
+  parallel and need little CPU, and from **Memory**.
 - **Resume** starts a new worker on the same folder. It plans again (a CDS job reuses the requests saved in its
   ledger, so it asks for exactly the same ones), skips the units in `units_done`, reuses chunks or files still in
   the spool, and carries on. If the job crashed after the export, it only finishes the cleanup.
@@ -93,6 +100,8 @@ sks-dl status ID                 # state.json, readable
 sks-dl log ID                    # the log
 sks-dl pause ID | resume ID | cancel ID
 sks-dl resume ID --connections 8
+sks-dl resume ID --max-workers 4  # at most 4 CPU cores for the whole job (0: no limit)
+sks-dl workers ID 4              # the same for a running or paused job, without resuming it
 sks-dl export ID                 # export a job's repository to Zarr again
 ```
 

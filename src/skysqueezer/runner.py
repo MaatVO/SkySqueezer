@@ -1,7 +1,7 @@
 """Job folders and process control.
 
 Each job lives in ``<data>/jobs/<id>/`` with ``job.json`` (spec), ``state.json`` (progress), ``log.txt`` and
-``control.json`` (requests from the UI: connections, pause/cancel). Detached jobs run in their own session
+``control.json`` (requests from the UI: connections, max workers, pause/cancel). Detached jobs run in their own session
 (``setsid``) with stdin/stdout detached, so they survive the SSH session or the web UI being closed.
 """
 
@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import netstore, oscompat
+from . import cpulimit, netstore, oscompat
 from .job import JobSpec
 from .paths import jobs_dir, shared_jobs_dir
 from .util import read_json, write_json_atomic
@@ -188,6 +188,7 @@ def status(job_dir: Path) -> dict:
     s["created_by"] = meta.get("created_by")
     s["storage"] = netstore.recorded(meta)
     s["spec"] = meta.get("spec") if isinstance(meta.get("spec"), dict) else {}
+    s["max_workers"] = cpulimit.wanted(job_dir, s["spec"])
     if not s["spec"]:
         s["status"] = "unreadable"
         s["error"] = "job.json is missing or damaged: this job cannot run (delete it)"
@@ -244,6 +245,7 @@ def _launch(job_dir: Path) -> int:
     write_json_atomic(job_dir / "control.json", ctl)
     out = open_nofollow(job_dir / "worker.out")
     env = dict(os.environ)
+    env.update(cpulimit.pool_env(cpulimit.wanted(job_dir)))
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # the worker unpacks its own copy; it outlives the parent
     p = subprocess.Popen(_self_cmd() + ["_worker", str(job_dir)], stdin=subprocess.DEVNULL, stdout=out,
                          stderr=subprocess.STDOUT, close_fds=True, cwd=str(job_dir), env=env,
@@ -256,7 +258,7 @@ def _launch(job_dir: Path) -> int:
 
 
 def run_foreground(job_dir: Path, verbose: bool = False) -> str:
-    from .engine import Engine, setup_logging
+    from .engine import setup_logging
 
     job_dir = Path(job_dir)
     st = status(job_dir)
@@ -270,9 +272,12 @@ def run_foreground(job_dir: Path, verbose: bool = False) -> str:
         raise RuntimeError(f"job {job_dir.name} is already running")
     try:
         log = setup_logging(job_dir, to_stdout=verbose)
-        if (st.get("spec") or {}).get("source") == "cds":
-            from .sources.cds.engine import CdsEngine as Engine
-        return _run_with_storage(lambda: Engine(job_dir, log))
+        with cpulimit.CpuLimit(job_dir, log):
+            if (st.get("spec") or {}).get("source") == "cds":
+                from .sources.cds.engine import CdsEngine as Engine
+            else:
+                from .engine import Engine
+            return _run_with_storage(lambda: Engine(job_dir, log))
     finally:
         os.close(lock)
 

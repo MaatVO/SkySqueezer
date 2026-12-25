@@ -28,14 +28,14 @@ from ..quota import next_reset
 from ..job import (COMPRESSORS, FREQS, STATS, AreaSpec, CdsSpec, DownloadSpec, JobSpec, OutputSpec, PartSpec, Point,
                    RegridSpec, TimeSpec)
 from ..util import human_bytes, human_duration
-from . import logo, regrid_help, structure, tour
+from . import logo, regrid_help, structure, summary_help, tour
 from .auth import TokenMiddleware
 from .fold import Fold
 from .steps import REQUIRED as STEP_REQUIRED, STATUS as STEP_STATUS, TITLES as STEP_TITLES, step_states
 from .theme import PINK, apply_theme
 
 STRUCT_KEYS = ("id", "status", "alive", "error", "outputs", "outputs_exist", "spec", "created_by", "run_by", "mine",
-               "takeover")
+               "takeover", "max_workers")
 STATUS_COLOR = {"running": "positive", "starting": "positive", "exporting": "positive", "completed": "positive",
                 "failed": "negative", "interrupted": "negative", "unreadable": "negative", "paused": "grey-6",
                 "paused_quota": "warning", "waiting_quota": "warning", "waiting_storage": "negative",
@@ -735,7 +735,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         "dtype": "float32", "compressor": "blosc-zstd", "clevel": 5, "shuffle": "shuffle", "sharding": False, "prune_history": True,
         "shard_auto": True, "shard_time": 1, "shard_space": 4, "extra_attrs": "",
         "key": None, "connections": 8, "spool_dir": "", "max_spool_gb": 20.0, "min_free_gb": 10.0,
-        "quota_safety": 0.9, "wait_for_quota": True, "memory_gb": 16.0, "rotate_keys": False, "rotate_pool": [],
+        "quota_safety": 0.9, "wait_for_quota": True, "memory_gb": 16.0, "max_workers": None, "rotate_keys": False, "rotate_pool": [],
         # Climate Data Store
         "source": "edh", "cds_options": {}, "grid": "native", "grid_custom": 0.5, "max_inflight": 4,
         "pack": "auto", "max_request_gb": 10.0,
@@ -1271,7 +1271,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 with ui.card().classes("edh-card edh-summary edh-tour-summary w-[26rem] max-lg:w-full sticky shrink-0 "
                                        "edh-scroll").style(
                         "top:80px;max-height:calc(100vh - 100px);overflow-y:auto"):
-                    ui.label("Summary").classes("edh-title").props("role=heading aria-level=2")
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label("Summary").classes("edh-title").props("role=heading aria-level=2")
+                        ui.button("How the summary works", icon="menu_book", on_click=lambda: summary_help.show(
+                            dialog_host, f["source"], ctx["plan"])).props('flat no-caps padding="xs sm"')
                     summary = ui.column().classes("gap-3 w-full").props("role=status")
                     with ui.row().classes("w-full items-center gap-3 no-wrap") as conn_row:
                         with_tip(ui.number("Connections", min=1, max=64, step=1).bind_value(
@@ -1296,8 +1299,13 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                           "downloads pause above this")
                                 with_hint(ui.number("Min free disk (GB)", min=0).bind_value(f, "min_free_gb").classes("grow"),
                                           "the job stops below this")
-                            with_hint(ui.number("Memory (GB)", min=0.5, step=0.5).bind_value(f, "memory_gb").classes("w-full"),
-                                      "most RAM processing and export may use")
+                            with ui.row().classes("w-full gap-3 no-wrap"):
+                                with_hint(ui.number("Memory (GB)", min=0.5, step=0.5).bind_value(f, "memory_gb").classes("grow"),
+                                          "most RAM processing and export may use")
+                                with_hint(ui.number("Max workers", min=1, step=1, placeholder="no limit").bind_value(
+                                    f, "max_workers").classes("grow"),
+                                          "CPU cores the job may use" + (
+                                              f", of {be.info['cpus']}" if be.info.get("cpus") else ""))
                             with ui.column().classes("w-full gap-3") as cds_settings:
                                 with_tip(ui.number("Requests waiting on the CDS", min=1, max=32, step=1).bind_value(
                                     f, "max_inflight").classes("w-full"),
@@ -2403,6 +2411,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                   spool_dir=f["spool_dir"] or None, max_spool_gb=float(f["max_spool_gb"] or 20),
                                   min_free_gb=float(f["min_free_gb"] or 0), quota_safety=float(f["quota_safety"]),
                                   wait_for_quota=f["wait_for_quota"], memory_gb=float(f["memory_gb"] or 16),
+                                  max_workers=_int(f.get("max_workers")) or None,
                                   rotate_keys=bool(f.get("rotate_keys")), rotate_pool=list(f.get("rotate_pool") or [])),
         )
 
@@ -3296,6 +3305,28 @@ def build_page(be, local: bool = False, embedded: bool = False):
 
                     ui.button("Apply", on_click=apply).props("flat no-caps")
 
+    def _workers_menu(s, d):
+        """Max workers of a job, running or stopped: on a shared computer it may have to give cores back."""
+        now, cores = s.get("max_workers"), be.info.get("cpus")
+        with ui.button(f"Max workers: {now or 'no limit'}", icon="memory").props("flat no-caps"):
+            with ui.menu().classes("edh-menu") as menu:
+                with ui.column().classes("gap-2 p-3"):
+                    with ui.row().classes("items-center gap-2 no-wrap"):
+                        n = ui.number("Max workers (CPU cores)", value=now, min=1, step=1, placeholder="no limit").props(
+                            "dense outlined clearable").classes("w-56")
+
+                        async def apply():
+                            menu.close()
+                            await act("job_max_workers", "max workers updated" + (
+                                "" if s.get("alive") else ": applies when you resume the job"), jid=d,
+                                n=max(1, int(n.value)) if n.value else None)
+
+                        ui.button("Apply", on_click=apply).props("flat no-caps")
+                    ui.label((f"Of the {cores} CPU cores of this machine. " if cores else "") +
+                             "Covers the whole job; empty = no limit. " +
+                             ("Applies within seconds." if s.get("alive") else "Applies when you resume.")).classes(
+                        "edh-muted text-caption").style("max-width:20rem")
+
     def _job_progress(s) -> tuple[int, int]:
         """Units done and in total; a CDS files-only job counts files downloaded."""
         total = s.get("units_total") or 0
@@ -3382,6 +3413,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 with ui.row().classes("gap-2 items-center"):  # always here, in the same place
                     if s.get("alive") and st not in ("waiting_quota", "waiting_storage"):
                         _connections_menu(s, d, spec)
+                    if spec and st not in ("completed", "unreadable"):
+                        _workers_menu(s, d)
                     if not s.get("alive"):
                         ui.button(icon="delete_outline", on_click=lambda d=d: confirm(
                             f"Delete the record of {d} and its temporary files? Outputs are kept.",
@@ -3777,7 +3810,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                  regrid_valid=round(100 * spec_.regrid.min_valid, 4),
                  key=known_key(dl.key, src), connections=dl.connections, spool_dir=dl.spool_dir or "",
                  max_spool_gb=dl.max_spool_gb, min_free_gb=dl.min_free_gb, quota_safety=dl.quota_safety,
-                 wait_for_quota=dl.wait_for_quota, memory_gb=dl.memory_gb, rotate_keys=dl.rotate_keys,
+                 wait_for_quota=dl.wait_for_quota, memory_gb=dl.memory_gb, max_workers=dl.max_workers, rotate_keys=dl.rotate_keys,
                  rotate_pool=list(dl.rotate_pool))
         if src == "cds":
             f["levels"] = [f"{x:g}" for x in (spec_.levels or [])]
@@ -4019,7 +4052,7 @@ _WATCHED = ("extra", "start", "end", "start_hour", "end_hour", "freq", "hours", 
             "lon_convention", "directory", "name", "out_format", "target_mode", "target_store", "extend_direction", "keepbits", "lossless", "chunk_layout",
             "chunk_time", "chunk_lat", "chunk_lon", "chunk_points", "dtype", "compressor", "clevel", "shuffle",
             "sharding", "shard_auto", "shard_time", "shard_space", "prune_history", "extra_attrs", "connections",
-            "quota_safety", "wait_for_quota", "rotate_keys", "memory_gb", "key", "grid", "grid_custom", "max_inflight", "pack",
+            "quota_safety", "wait_for_quota", "rotate_keys", "memory_gb", "max_workers", "key", "grid", "grid_custom", "max_inflight", "pack",
             "max_request_gb", "regrid", "regrid_step", "regrid_valid")
 
 

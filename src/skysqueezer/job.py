@@ -132,6 +132,7 @@ class DownloadSpec:
     quota_safety: float = 0.9  # stop at this fraction of the monthly quota
     wait_for_quota: bool = True  # when the limit is hit: wait for the monthly reset, then continue
     memory_gb: float = 16.0  # processing memory budget
+    max_workers: int | None = None  # most CPU cores the whole job may use; None = all (see ``cpulimit``)
     # when the key runs out (its local limit, or Earth Data Hub refuses it): continue with another key of the account
     # that runs the job, with requests left; only when no key has any does wait_for_quota apply
     rotate_keys: bool = False

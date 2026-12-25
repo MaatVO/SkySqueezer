@@ -122,3 +122,115 @@ def test_a_server_from_before_the_rename_keeps_its_folder():
     assert asyncio.run(remote._state_dir(_FakeConn(set()))) == new
     assert asyncio.run(remote._state_dir(_FakeConn(set(), dirs={old}))) == old  # its jobs and keys stay found
     assert asyncio.run(remote._state_dir(_FakeConn(set(), dirs={old, new}))) == new
+
+
+def test_uv_build_for_the_server():
+    from skysqueezer import remote
+
+    assert remote._uv_target("Linux x86_64") == "x86_64-unknown-linux-musl"  # static: any glibc
+    assert remote._uv_target("Linux aarch64") == "aarch64-unknown-linux-musl"
+    assert remote._uv_target("Darwin arm64") == "aarch64-apple-darwin"
+    assert remote._uv_target("Linux mips") is None and remote._uv_target("") is None
+
+
+class _NoUvConn(_FakeConn):
+    """A server without uv anywhere and whose python3 has no ensurepip (Debian without python3-venv, no sudo)."""
+
+    def __init__(self, fetch_ok=True):
+        super().__init__(set())
+        self.fetch_ok, self.unpacked = fetch_ok, False
+
+    async def run(self, cmd, check=False):
+        import shlex
+        from types import SimpleNamespace
+
+        inner = shlex.split(cmd)[2]
+        if inner.startswith("command -v uv"):
+            self.cmds.append(inner)
+            return SimpleNamespace(exit_status=1, stdout="")
+        if inner.startswith("test -x ") and "/uv" in inner:
+            self.cmds.append(inner)
+            return SimpleNamespace(exit_status=1, stdout="")
+        if inner.startswith("test -x ") and inner.endswith("/bin/python"):  # no environment yet
+            self.cmds.append(inner)
+            return SimpleNamespace(exit_status=1, stdout="")
+        if inner == "uname -sm":
+            self.cmds.append(inner)
+            return SimpleNamespace(exit_status=0, stdout="Linux x86_64")
+        if "sys.version_info" in inner:  # python3 is 3.12
+            self.cmds.append(inner)
+            return SimpleNamespace(exit_status=0, stdout="1")
+        if "import ensurepip" in inner:
+            self.cmds.append(inner)
+            return SimpleNamespace(exit_status=1, stdout="")
+        if inner.startswith("if command -v curl"):
+            self.cmds.append(inner)
+            return SimpleNamespace(exit_status=0 if self.fetch_ok else 1, stdout="")
+        if "tar -xzf" in inner:
+            self.cmds.append(inner)
+            self.unpacked = True
+            return SimpleNamespace(exit_status=0, stdout="uv 0.9.0")
+        return await super().run(cmd, check)
+
+
+def test_a_server_without_uv_or_venv_gets_its_own_uv():
+    """No sudo, no python3-venv: the app puts uv in its own folder and builds the environment with it."""
+    import asyncio
+
+    from skysqueezer import remote
+
+    conn = _NoUvConn()
+    asyncio.run(remote.setup(conn))
+    uv = "/home/u/.local/share/sks-dl/bin/uv"
+    assert conn.unpacked and any("uv-x86_64-unknown-linux-musl.tar.gz" in c for c in conn.cmds)
+    assert any(f"{uv} venv --python 3.12 --clear" in c for c in conn.cmds)
+    assert not any("python3 -m venv" in c for c in conn.cmds)
+
+
+def test_uv_is_sent_from_this_computer_when_the_server_cannot_download(monkeypatch):
+    import asyncio
+
+    from skysqueezer import remote
+
+    sent = {}
+
+    class _Sftp:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        def open(self, path, mode):
+            sent["path"] = path
+
+            class F:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    pass
+
+                async def write(self, data):
+                    sent["data"] = data
+            return F()
+
+    conn = _NoUvConn(fetch_ok=False)
+    conn.start_sftp_client = lambda: _Sftp()
+    monkeypatch.setattr(remote, "_download", lambda url: b"tgz")
+    asyncio.run(remote.setup(conn))
+    assert sent == {"path": "/home/u/.local/share/sks-dl/bin/uv.tar.gz", "data": b"tgz"} and conn.unpacked
+
+
+def test_no_uv_and_no_ensurepip_says_what_to_do(monkeypatch):
+    import asyncio
+
+    import pytest
+
+    from skysqueezer import remote
+
+    conn = _NoUvConn(fetch_ok=False)
+    monkeypatch.setattr(remote, "_download", lambda url: (_ for _ in ()).throw(OSError("offline")))
+    conn.start_sftp_client = lambda: None
+    with pytest.raises(remote.SetupFailed, match="ensurepip"):
+        asyncio.run(remote.setup(conn))

@@ -221,31 +221,119 @@ async def capabilities(conn, py: str) -> dict:
     return out
 
 
+UV_URL = "https://github.com/astral-sh/uv/releases/latest/download/uv-{target}.tar.gz"
+
+
+def _uv_target(uname: str) -> str | None:
+    """The uv release build for ``uname -sm`` output. Linux gets the static (musl) build where there is one, so it
+    runs whatever the server's glibc."""
+    parts = uname.split()
+    if len(parts) != 2:
+        return None
+    system, machine = parts[0], parts[1].lower()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    if system == "Linux":
+        return {"x86_64": "x86_64-unknown-linux-musl", "aarch64": "aarch64-unknown-linux-musl",
+                "ppc64le": "powerpc64le-unknown-linux-gnu", "s390x": "s390x-unknown-linux-gnu"}.get(machine)
+    if system == "Darwin":
+        return {"x86_64": "x86_64-apple-darwin", "aarch64": "aarch64-apple-darwin"}.get(machine)
+    return None
+
+
+async def _find_uv(conn, state: str) -> str | None:
+    """uv on the server's PATH, in the usual user folders, or the copy this app put in ``<state>/bin``."""
+    rc, out = await _sh(conn, "command -v uv 2>/dev/null")
+    if rc == 0 and out.strip():
+        return out.strip().splitlines()[-1]
+    home = await _home(conn)
+    for p in (f"{state}/bin/uv", f"{home}/.local/bin/uv", f"{home}/.cargo/bin/uv"):
+        if (await _sh(conn, f"test -x {shlex.quote(p)} && {shlex.quote(p)} --version >/dev/null 2>&1"))[0] == 0:
+            return p
+    return None
+
+
+async def _install_uv(conn, state: str, log) -> str | None:
+    """Put uv (one static binary, no root, nothing else touched) in ``<state>/bin``. The server downloads it with
+    curl, wget or python3; when it cannot reach GitHub, this computer downloads it and sends it over SFTP.
+    None when neither works: the caller falls back to ``python3 -m venv``."""
+    rc, uname = await _sh(conn, "uname -sm")
+    target = _uv_target(uname) if rc == 0 else None
+    if not target:
+        log(f"no uv build for this server ({uname.strip() or 'unknown system'})")
+        return None
+    url = UV_URL.format(target=target)
+    bindir, uv = f"{state}/bin", f"{state}/bin/uv"
+    tgz, tmp = f"{bindir}/uv.tar.gz", f"{bindir}/.uv-unpack"
+    q = shlex.quote
+    log("the server has no uv: fetching it into the app's folder (no admin rights needed) …")
+    await _sh(conn, f"mkdir -p {q(bindir)}", check=True)
+    fetch = (f"if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o {q(tgz)} {q(url)}; "
+             f"elif command -v wget >/dev/null 2>&1; then wget -q -O {q(tgz)} {q(url)}; "
+             f"else python3 -c 'import sys, urllib.request as u; u.urlretrieve(sys.argv[1], sys.argv[2])' "
+             f"{q(url)} {q(tgz)}; fi")
+    unpack = (f"rm -rf {q(tmp)} && mkdir -p {q(tmp)} && tar -xzf {q(tgz)} -C {q(tmp)} && "
+              f"mv -f {q(tmp)}/*/uv {q(uv)}.part && chmod +x {q(uv)}.part && mv -f {q(uv)}.part {q(uv)} && "
+              f"rm -rf {q(tmp)} {q(tgz)} && {q(uv)} --version")
+    rc, out = await _sh(conn, fetch)
+    if rc:
+        log("the server could not download uv: sending it from this computer …")
+        try:
+            data = await asyncio.to_thread(_download, url)
+            async with conn.start_sftp_client() as sftp:
+                async with sftp.open(tgz, "wb") as fh:
+                    await fh.write(data)
+        except Exception as e:  # noqa: BLE001 — any failure: fall back to python3 -m venv
+            log(f"could not get uv: {e}")
+            return None
+    rc, out = await _sh(conn, unpack)
+    if rc:
+        log(f"could not unpack uv: {out[-300:]}")
+        return None
+    log(f"{out.strip()} ready in {bindir}")
+    return uv
+
+
+def _download(url: str) -> bytes:
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=120) as r:
+        return r.read()
+
+
 async def setup(conn, log=lambda m: None) -> dict:
-    """Create ``<state>/venv-<deps id>`` on the server and install the packages (uv when there, else python3 -m
-    venv). A new directory: environments that running jobs use are left alone. An environment whose python exists
-    is not cleared (it may be in use): only the packages are installed into it. Returns ``capabilities``."""
+    """Create ``<state>/venv-<deps id>`` on the server and install the packages. With uv: the server's own, else
+    one this app fetches into ``<state>/bin`` (no root, and uv brings its own Python when the server has no 3.12),
+    else ``python3 -m venv`` (needs ensurepip, which Debian ships apart in python3-venv). A new directory:
+    environments that running jobs use are left alone. An environment whose python exists is not cleared (it may
+    be in use): only the packages are installed into it. Returns ``capabilities``."""
     state = await _state_dir(conn)
     venv = venv_dir(state)
     py = f"{venv}/bin/python"
     deps = " ".join(shlex.quote(d) for d in DEPS)
     await _sh(conn, f"mkdir -p {shlex.quote(state)}", check=True)
     exists = (await _sh(conn, f"test -x {shlex.quote(py)}"))[0] == 0
-    rc, _ = await _sh(conn, "command -v uv >/dev/null 2>&1")
-    uv = rc == 0
+    uv = await _find_uv(conn, state) or await _install_uv(conn, state, log)
+    no_pip = False
     if uv:
         log("creating the environment with uv …" if not exists else "updating the packages with uv …")
-        create = f"uv venv --python 3.12 --clear {shlex.quote(venv)}"
-        install = f"uv pip install --python {shlex.quote(py)} {deps}"
+        create = f"{shlex.quote(uv)} venv --python 3.12 --clear {shlex.quote(venv)}"
+        install = f"{shlex.quote(uv)} pip install --python {shlex.quote(py)} {deps}"
     else:
         rc, out = await _sh(conn, "python3 -c 'import sys; print(int(sys.version_info >= (3, 12)))' 2>/dev/null")
         if not exists and out.strip() != "1":
-            raise SetupFailed("the server needs Python 3.12 or newer, or `uv` (https://docs.astral.sh/uv/): "
-                              "install one of them and connect again")
+            raise SetupFailed("could not get uv on the server, and it has no Python 3.12 or newer: give the "
+                              "server internet access (GitHub and PyPI) and connect again")
+        # An environment left without pip (an earlier python3 -m venv that stopped at ensurepip) gets pip added
+        # in place, without --clear.
+        no_pip = exists and (await _sh(conn, f"{shlex.quote(py)} -m pip --version >/dev/null 2>&1"))[0] != 0
+        rc, _ = await _sh(conn, "python3 -c 'import ensurepip' 2>/dev/null")
+        if (not exists or no_pip) and rc:
+            raise SetupFailed("could not get uv on the server, and its python3 cannot create environments "
+                              "(no ensurepip): give the server internet access to GitHub and connect again")
         log("creating the environment with python3 …" if not exists else "updating the packages with pip …")
-        create = f"python3 -m venv --clear {shlex.quote(venv)}"
+        create = (f"python3 -m venv {shlex.quote(venv)}" if no_pip else
+                  f"python3 -m venv --clear {shlex.quote(venv)}")
         install = f"{shlex.quote(py)} -m pip install --quiet {deps}"
-    steps = [install] if exists else [create, install]
+    steps = [create, install] if not exists or (not uv and no_pip) else [install]
     for step in steps:
         rc, out = await _run(conn, step, log)
         if rc:
@@ -254,7 +342,7 @@ async def setup(conn, log=lambda m: None) -> dict:
         if not group:
             continue
         opt = " ".join(shlex.quote(d) for d in group)
-        step = (f"uv pip install --python {shlex.quote(py)} {opt}" if uv else
+        step = (f"{shlex.quote(uv)} pip install --python {shlex.quote(py)} {opt}" if uv else
                 f"{shlex.quote(py)} -m pip install --quiet {opt}")
         log(f"adding {what} support (Climate Data Store) …")
         rc, out = await _run(conn, step, log)

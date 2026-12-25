@@ -19,6 +19,16 @@ def cmd_worker(a):
     sys.exit(0 if run_foreground(a.job) in ("completed", "paused", "paused_quota", "cancelled") else 1)
 
 
+def _set_workers(job, n: int):
+    from . import runner
+
+    if n < 0:
+        sys.exit("max workers must be 1 or more, or 0 for no limit")
+    runner.set_control(job, max_workers=n)
+    print(f"max workers: {n or 'no limit'}" + (" (applies within seconds)" if runner.status(job)["alive"] else
+                                               " (applies when the job is resumed)"))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="sks-dl", description="SkySqueezer: weather and climate dataset downloader")
     from . import __version__
@@ -78,8 +88,12 @@ def main(argv=None):
         if name == "resume":
             x.add_argument("--foreground", action="store_true")
             x.add_argument("--connections", type=int)
+            x.add_argument("--max-workers", type=int, metavar="N",
+                           help="most CPU cores the whole job may use from now on (0: no limit)")
             x.add_argument("--key", help="continue with this API key (by name), e.g. when the job's key is out of "
                                          "requests; the job keeps using it from then on")
+    x = sub.add_parser("workers", help="limit the CPU cores a job may use, also while it runs"); x.add_argument("job")
+    x.add_argument("n", type=int, help="most CPU cores the whole job may use (0: no limit)")
     x = sub.add_parser("export", help="export a job's Icechunk repository to plain Zarr"); x.add_argument("job")
     x = sub.add_parser("_worker"); x.add_argument("job")
     sub.add_parser("agent", help=argparse.SUPPRESS)  # used by the app over SSH
@@ -289,6 +303,8 @@ def main(argv=None):
         job = runner.resolve(a.job)
         if a.connections:
             runner.set_control(job, connections=a.connections)
+        if a.max_workers is not None:
+            _set_workers(job, a.max_workers)
         if a.key:
             from . import service
 
@@ -305,6 +321,8 @@ def main(argv=None):
         if a.foreground:
             sys.exit(0 if runner.run_foreground(job, verbose=True) == "completed" else 1)
         print(f"resumed in the background (pid {runner.launch(job)})")
+    elif a.cmd == "workers":
+        _set_workers(runner.resolve(a.job), a.n)
     elif a.cmd == "log":
         print((runner.resolve(a.job) / "log.txt").read_text())
     elif a.cmd == "export":

@@ -16,8 +16,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import (__version__, catalog, chunking, keys, netstore, projection, quota, runner, sample, sources, sshconfig,
-               store)
+from . import (__version__, catalog, chunking, cpulimit, keys, netstore, projection, quota, runner, sample, sources,
+               sshconfig, store)
 from .gui import structure
 from .http import RequestCounter
 from .job import JobSpec, resolve_names
@@ -37,7 +37,8 @@ def _key(name, provider: str = sources.EDH):
 
 def hello() -> dict:
     return {"version": __version__, "default_dir": str(Path("~/sks-data").expanduser()),
-            "platform": f"{platform.system()} {platform.machine()}", "python": platform.python_version()}
+            "platform": f"{platform.system()} {platform.machine()}", "python": platform.python_version(),
+            "cpus": cpulimit.available()}
 
 
 # ------------------------------------------------------------------ keys and quota
@@ -625,6 +626,7 @@ def job_start(spec: dict) -> dict:
             raise ValueError(f"the storage {gone['host']} is not connected: connect it again in the output step")
     if not 1 <= int(s.download.connections) <= 64:
         raise ValueError("connections must be between 1 and 64")
+    _check_workers(s.download.max_workers)
     if src.id == sources.CDS:
         if s.output.target_mode == "extend":
             raise ValueError("extending an existing store is not available for Climate Data Store jobs yet")
@@ -764,6 +766,19 @@ def job_stop(jid: str, action: str) -> dict:
 
 def job_connections(jid: str, n: int) -> dict:
     runner.set_control(runner.resolve(jid), connections=int(n))
+    return {"ok": True}
+
+
+def _check_workers(n) -> None:
+    if n is not None and int(n) < 1:
+        raise ValueError("max workers must be at least 1 (leave it empty for no limit)")
+
+
+def job_max_workers(jid: str, n: int | None = None) -> dict:
+    """The most CPU cores the job may use (None: no limit). A running job follows within seconds; a stopped one
+    starts with it when it is resumed."""
+    _check_workers(n)
+    runner.set_control(runner.resolve(jid), max_workers=int(n or 0))
     return {"ok": True}
 
 
@@ -976,6 +991,6 @@ def folder_check(path: str) -> dict:
 METHODS = {f.__name__: f for f in (
     hello, sources_list, keys_list, key_status, key_add, key_test, key_remove, key_default, key_set_quota, key_calibrate,
     collections, datasets, cds_describe, cds_check, cds_options, cds_plan, dataset_load, plan, sample_run, job_start, jobs_list, job_resume, job_stop,
-    job_connections, job_inflight, job_requests, job_delete, job_log, store_structure, store_inspect, list_dirs,
+    job_connections, job_max_workers, job_inflight, job_requests, job_delete, job_log, store_structure, store_inspect, list_dirs,
     param_info, job_takeover, jobs_folder, jobs_folder_set, folder_check, storage_info, storage_connect,
     storage_disconnect)}
