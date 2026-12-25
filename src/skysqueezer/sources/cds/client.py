@@ -481,7 +481,10 @@ class CDSClient:
             if failures > self.retries:
                 raise CDSError(err or "download failed")
             await asyncio.sleep(self._wait(failures - 1, ra))
-        got = part.stat().st_size
+        got = part.stat().st_size if part.exists() else 0
+        if not got:
+            part.unlink(missing_ok=True)
+            raise CDSError("the result file is empty")
         if size is not None and got != size:
             part.unlink(missing_ok=True)
             raise CDSError(f"download incomplete: {got} of {size} bytes")

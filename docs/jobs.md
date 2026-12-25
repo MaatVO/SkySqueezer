@@ -82,12 +82,17 @@ Active states are `starting`, `running`, `waiting_quota` and `exporting`. A job 
 - **Resume** starts a new worker on the same folder. It plans again (a CDS job reuses the requests saved in its
   ledger, so it asks for exactly the same ones), skips the units in `units_done`, reuses chunks or files still in
   the spool, and carries on. If the job crashed after the export, it only finishes the cleanup.
+- **Delete** removes the job folder and its temporary files, never the finished stores. Requests of a CDS job still
+  waiting in the queue are removed there too, and an unfinished extension is taken back out of the store it was
+  extending (see [Extending a store](storage.md#extending-a-store)).
 
 What makes resuming safe:
 
 - a unit is committed to Icechunk in one transaction, then recorded in `units_done`;
 - each source chunk (EDH) or request (CDS) is fetched once, and spool files are deleted only when no later unit
   needs them;
+- a downloaded chunk that disappears before it is used (a clean-up of the temporary folder, a disk disconnected)
+  stops the job with an error; it is never written as missing values;
 - the CDS ledger records each request **before** it is sent (see
   [Life of one CDS request](climate-data-store.md#3-the-request-ledger)).
 
@@ -102,7 +107,9 @@ sks-dl pause ID | resume ID | cancel ID
 sks-dl resume ID --connections 8
 sks-dl resume ID --max-workers 4  # at most 4 CPU cores for the whole job (0: no limit)
 sks-dl workers ID 4              # the same for a running or paused job, without resuming it
-sks-dl export ID                 # export a job's repository to Zarr again
+sks-dl export ID                 # export a completed job's repository to Zarr again
 ```
+
+Errors are one line. Set `SKS_DL_DEBUG=1` to get the full traceback, for a bug report.
 
 `ID` can be the job folder, the full id, or any beginning or end of the id that matches one job only.

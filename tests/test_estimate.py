@@ -144,7 +144,7 @@ def test_the_explanation_matches_the_estimates():
     from skysqueezer.job import OutputSpec
 
     def ratio(freq):
-        return chunking.compression_ratio(NS(spec=NS(output=OutputSpec(), time=NS(freq=freq))))
+        return chunking.compression_ratio(NS(spec=NS(output=OutputSpec(), time=NS(freq=freq)), ds=NS()))
 
     assert (h.DOWNLOAD, h.HOURLY, h.DAILY) == (planner.DEFAULT_COMPRESSION, ratio("none"), ratio("day"))
     assert h.SAMPLED == sample.DEFAULT_REQUESTS

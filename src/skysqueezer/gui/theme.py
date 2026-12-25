@@ -130,7 +130,7 @@ a {{ color: var(--edh-accent-text); }}
 .edh-mobile-bar.edh-bar-hidden {{ transform: translateY(100%); }}
 .edh-bar-text {{ font-size: var(--edh-fs-sm); }}
 @media (max-width: 1023px) {{ .nicegui-content {{ padding-bottom: 88px !important; }} }}
-@media (max-width: 767px) {{ .edh-job-tiles {{ width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+@media (max-width: 1023px) {{ .edh-job-tiles {{ width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
 .edh-grad-bar .q-linear-progress__track {{ background: var(--edh-surface-2) !important; opacity: 1 !important; }}
 .q-chip {{ border-radius: 4px; }}
 .edh-badge {{ font-size: var(--edh-fs-xs); padding: 2px 6px; border-radius: 4px; }}

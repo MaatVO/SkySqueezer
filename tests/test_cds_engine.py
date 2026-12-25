@@ -138,7 +138,7 @@ def test_submission_cut_short_is_found_again(home, fast):
         async with CDSClient(TOKEN) as c:
             return await c.submit(ERA, e["inputs"])
     asyncio.run(submit())
-    eng.ledger.set(e, state="submitting")
+    eng.ledger.set(e, state="submitting", submitted_at=cds_engine.now_iso())
     assert fast.submissions == 1
     assert run_foreground(job) == "completed"
     assert fast.submissions == 1  # adopted, not submitted again

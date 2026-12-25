@@ -6,6 +6,7 @@ config (ProxyJump, IdentityFile, certificates …) to an alias by itself. ``Matc
 
 import glob
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -35,8 +36,7 @@ def _lines(path: Path, depth: int = 0):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if "=" in line.split(None, 1)[0]:
-            line = line.replace("=", " ", 1)
+        line = re.sub(r"^(\w+)\s*=\s*", r"\1 ", line)  # "Key=value" and "Key = value" are allowed too
         try:
             parts = shlex.split(line, comments=True)
         except ValueError:

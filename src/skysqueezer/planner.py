@@ -6,21 +6,47 @@ space into processing *groups* that fit the memory budget.
 """
 
 import copy
+import math
 from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
-from . import regrid
+from . import partial, regrid
 from .catalog import Dataset, Variable
+from .codecs import chunk_key
 from .job import STATS, AreaSpec, JobSpec
+from .sources import arco
 
 DEFAULT_COMPRESSION = 0.165  # compressed / raw size of ERA5 chunks on EDH (measured)
+# ARCO-ERA5: a chunk is one hour of the whole globe, so parts of chunks are read and a unit holds many of them
+BLOCK = 512 * 1024  # uncompressed bytes of a block, the least that can be read of a chunk
+PART_SAVES = 2 * BLOCK  # a part of a chunk is read when it leaves out at least this much (it costs a request more)
+ROW_GAP = 32  # points: rows closer than this are read together
+UNIT_HOURS = 720  # longest unit, in hours of data
+UNIT_BYTES = 4e9  # and about the most it downloads
 
 
 class PlanError(ValueError):
     pass
+
+
+def check_area(a: AreaSpec) -> None:
+    """Refuse coordinates that are not on the globe (a typo would otherwise select something else, or nothing)."""
+    if a.mode == "bbox":
+        if not (-90 <= a.south <= 90 and -90 <= a.north <= 90):
+            raise PlanError("the latitudes of the box must be between -90 and 90")
+        if a.south > a.north:
+            raise PlanError("south must be <= north")
+        if not (-360 <= a.west <= 360 and -360 <= a.east <= 360):
+            raise PlanError("the longitudes of the box must be between -360 and 360")
+    elif a.mode == "points":
+        for p in a.points:
+            if not math.isfinite(p.lon):
+                raise PlanError(f"point {p.name}: longitude {p.lon} is not a number")
+            if not -90 <= p.lat <= 90:
+                raise PlanError(f"point {p.name}: latitude {p.lat} out of range")
 
 
 def select_area(lat, lon, a: AreaSpec, warnings: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -34,22 +60,22 @@ def select_area(lat, lon, a: AreaSpec, warnings: list[str]) -> tuple[np.ndarray,
         lat_idx = np.arange(len(lat))
         lon_idx = np.argsort(out_lon_all, kind="stable")
     elif a.mode == "bbox":
-        if a.south > a.north:
-            raise PlanError("south must be <= north")
         lat_idx = np.where((lat >= a.south - eps) & (lat <= a.north + eps))[0]
         w = (a.west + 180.0) % 360.0 - 180.0 if a.west != 180 else 180.0
-        e = (a.east + 180.0) % 360.0 - 180.0 if a.east != 180 else 180.0
+        e = (a.east + 180.0) % 360.0 - 180.0 if a.east % 360.0 != 180 else 180.0
         if a.east - a.west >= 360:
-            mask = np.ones(len(lon180), bool)
-        elif w <= e:
-            mask = (lon180 >= w - eps) & (lon180 <= e + eps)
-        else:  # crosses the antimeridian
-            mask = (lon180 >= w - eps) | (lon180 <= e + eps)
+            rel, mask = None, np.ones(len(lon180), bool)
+        else:
+            rel = (lon180 - w) % 360.0  # eastwards from the west edge
+            rel = np.where(rel > 360.0 - eps, 0.0, rel)
+            mask = rel <= (a.east - a.west) % 360.0 + eps
+            if not conv360 and w < e == 180:  # the 180° meridian closes this box: 180, not -180
+                out_lon_all = np.where(mask & (lon180 < w - eps), out_lon_all + 360.0, out_lon_all)
         lon_idx = np.where(mask)[0]
-        if w <= e or conv360:
+        if rel is None or w <= e or conv360:
             key = out_lon_all[lon_idx]
         else:
-            key = (lon180[lon_idx] - w) % 360.0
+            key = rel[lon_idx]
         lon_idx = lon_idx[np.argsort(key, kind="stable")]
         if len(lon_idx) > 1 and np.any(np.diff(out_lon_all[lon_idx]) <= 0):
             warnings.append("the box crosses the longitude seam of the chosen convention: longitudes "
@@ -122,15 +148,24 @@ class VarPlan:
     cx: int
     tiles: list[tuple[int, int]]
     groups: list[list[tuple[int, int]]] = field(default_factory=list)
+    lc: int = 1  # levels in a source chunk
+    # rows processed at once, counted from row ``row0``: the first number of a tile in ``groups``. None: the source's
+    # tiles. Set when a source tile is the whole globe, which over a long period does not fit in memory.
+    band: int | None = None
+    row0: int = 0
 
-    def chunk_url(self, base: str, t: int | None, li: int | None, ty: int, tx: int) -> str:
-        parts = [self.var.name, "c"]
-        if t is not None:
-            parts.append(str(t))
-        if li is not None:
-            parts.append(str(li))
-        parts += [str(ty), str(tx)]
-        return f"{base}/{'/'.join(parts)}"
+    def chunk_url(self, base: str, t: int | None, lc: int | None, ty: int, tx: int) -> str:
+        """The address of a source chunk; ``lc`` numbers it along the level dimension."""
+        return f"{base}/{self.var.name}/{chunk_key(self.var.meta, tuple(i for i in (t, lc, ty, tx) if i is not None))}"
+
+    def byte_range(self, li: int | None, r0: int, r1: int, item: int) -> tuple[int, int]:
+        """Where rows ``r0`` to ``r1`` (exclusive) of level ``li`` lie in an uncompressed chunk of one time step."""
+        start = (li % self.lc if li is not None else 0) * self.cy
+        return (start + r0) * self.cx * item, (start + r1) * self.cx * item
+
+    def group_rows(self, rows: np.ndarray) -> np.ndarray:
+        """The number that source rows have in ``groups``."""
+        return rows // self.cy if self.band is None else (rows - self.row0) // self.band
 
 
 @dataclass
@@ -158,9 +193,12 @@ class Plan:
     def __init__(self, spec: JobSpec, ds: Dataset):
         self.spec = spec
         self.ds = ds
-        self.warnings: list[str] = []
+        if ds.arco:  # what the store's attributes say (``store``)
+            self.provider, self.license = arco.PROVIDER, arco.LICENSE
+            self.level_attrs = arco.LEVEL_ATTRS.get(ds.meta.level_dim)
         self._select_vars()
         self._select_space()
+        self._slices()
         self._select_time()
         self._tiles_and_groups()
         self._chunks()
@@ -174,18 +212,22 @@ class Plan:
         if unknown:
             raise PlanError(f"unknown variables: {', '.join(unknown)}")
         self.vars: list[VarPlan] = []
+        self.warnings: list[str] = []
         freq = spec.time.freq
-        for name in spec.variables:
+        for name in dict.fromkeys(spec.variables):  # once each, also when a job file repeats one
             v = ds.variables[name]
             if v.kind == "unsupported":
                 raise PlanError(f"variable {name} has an unsupported layout {v.dims}")
             if v.kind == "static" or freq == "none":
                 stats = ["none"]
             else:
-                stats = spec.time.stats.get(name) or [v.default_stat()]
+                stats = list(dict.fromkeys(spec.time.stats.get(name) or [v.default_stat()]))
                 bad = [s for s in stats if s not in STATS]
                 if bad:
                     raise PlanError(f"unknown statistic {bad} for {name}")
+                if not regrid.averages(name, v.attrs) and {"mean", "sum"} & set(stats):
+                    self.warnings.append(f"{name} is a direction or a code: its mean or sum has no meaning (350° and "
+                                         "10° would give 180°); use the first value, or hourly data")
             base = spec.rename.get(name) or name  # combined jobs: a name another dataset already uses
             out_names = [base] if len(stats) == 1 else [f"{base}_{s}" for s in stats]
             level_idx = []
@@ -198,9 +240,10 @@ class Plan:
                 level_idx = sorted(levels.index(l) for l in wanted)
             tc = v.chunks[0] if v.kind != "static" else 0
             cy, cx = v.chunks[-2], v.chunks[-1]
-            if v.kind == "level" and v.chunks[1] != 1:
-                raise PlanError(f"{name}: level chunk size {v.chunks[1]} != 1 is not supported")
-            self.vars.append(VarPlan(v, stats, out_names, level_idx, tc, cy, cx, tiles=[]))
+            lc = v.chunks[1] if v.kind == "level" else 1
+            if lc != 1 and not (ds.arco and tc == 1 and v.decoder().sliceable):
+                raise PlanError(f"{name}: level chunk size {lc} != 1 is not supported")
+            self.vars.append(VarPlan(v, stats, out_names, level_idx, tc, cy, cx, tiles=[], lc=lc))
         self.has_levels = any(vp.var.kind == "level" for vp in self.vars)
         if self.has_levels:
             all_idx = sorted({i for vp in self.vars for i in vp.level_idx})
@@ -213,6 +256,7 @@ class Plan:
     # ------------------------------------------------------------ space
     def _select_space(self):
         a, ds = self.spec.area, self.ds
+        check_area(a)
         lat = ds.lat
         self.regrid = make_regridder(self.spec, lat, ds.lon)
         if a.mode == "points":
@@ -221,8 +265,6 @@ class Plan:
             self.points = a.points
             pi, pj = [], []
             for p in a.points:
-                if not -90 <= p.lat <= 90:
-                    raise PlanError(f"point {p.name}: latitude {p.lat} out of range")
                 pi.append(int(np.argmin(np.abs(lat - p.lat))))
                 d = np.abs(((ds.lon - p.lon) + 180.0) % 360.0 - 180.0)
                 pj.append(int(np.argmin(d)))
@@ -251,6 +293,54 @@ class Plan:
         self.lon_idx = np.r_[lon_idx, np.setdiff1d(self.regrid.cols, lon_idx)]
         if len(self.lat_idx) > len(lat_idx) or len(self.lon_idx) > len(lon_idx):
             self.inside = np.isin(self.lat_idx, lat_idx), np.isin(self.lon_idx, lon_idx)
+
+    # ------------------------------------------------------------ parts of chunks (ARCO-ERA5)
+    def _slices(self):
+        """Which part of each chunk is downloaded: ``slices[variable index, level chunk]`` is a list of byte ranges of
+        the uncompressed chunk, or None for all of it. ``chunk_raw``: the uncompressed bytes that takes."""
+        self.slices: dict[tuple, tuple | None] = {}
+        self.chunk_raw: dict[tuple, float] = {}
+        if not self.ds.arco:
+            return
+        for n, vp in enumerate(self.vars):
+            v, item = vp.var, vp.var.decoder().dtype.itemsize
+            full = int(np.prod(v.chunks)) * item
+            for lc in sorted({i // vp.lc for i in vp.level_idx}) or [None]:
+                self.slices[n, lc], self.chunk_raw[n, lc] = None, full
+                if vp.tc != 1 or vp.cy < v.shape[-2] or vp.cx < v.shape[-1] or not v.decoder().sliceable:
+                    continue
+                rows = np.unique(self.point_i if self.points is not None else self.lat_idx)
+                cuts = np.where(np.diff(rows) > ROW_GAP)[0] + 1
+                runs = [(int(r[0]), int(r[-1]) + 1) for r in np.split(rows, cuts)]
+                parts = tuple(vp.byte_range(i, *run, item)
+                              for i in ([i for i in vp.level_idx if i // vp.lc == lc] or [None]) for run in runs)
+                blocks = {b for a, z in parts for b in range(a // BLOCK, (z - 1) // BLOCK + 1)}
+                need = min(full, len(blocks) * BLOCK)
+                if full - need >= PART_SAVES:
+                    self.slices[n, lc], self.chunk_raw[n, lc] = parts, need
+
+    def chunk_part(self, c) -> tuple | None:
+        """The byte ranges of chunk ``c`` the job downloads; None: the whole chunk."""
+        return self.slices.get((c[1], c[3]))
+
+    def chunk_name(self, c) -> str:
+        """What the bytes downloaded for chunk ``c`` are: its address, and which part of it."""
+        url, part = self.vars[c[1]].chunk_url(self.ds.url, *c[2:]), self.chunk_part(c)
+        return url if part is None else f"{url}#{part}"
+
+    async def fetch(self, client, c) -> bytes | None:
+        """Download chunk ``c``, or the part of it the job needs. None: the store does not have it (all empty)."""
+        url, part = self.vars[c[1]].chunk_url(self.ds.url, *c[2:]), self.chunk_part(c)
+        return await client.get(url) if part is None else await partial.fetch(client, url, part)
+
+    def _unit_periods(self) -> int:
+        """ARCO-ERA5: output periods per unit. One chunk is one hour: a commit for each would be far too many. The
+        size depends on the selection's variables, levels and area, never on its period."""
+        hours = max(1, round(float(np.median(self.p_end - self.p_start))))  # of a period
+        per_hour = arco.COMPRESSION * sum(self.chunk_raw[k] for k in self.chunk_raw
+                                          if self.vars[k[0]].var.kind != "static")
+        fit = min(UNIT_HOURS, max(24, int(UNIT_BYTES // per_hour) // 24 * 24))
+        return max(1, fit // hours)
 
     # ------------------------------------------------------------ time
     def _select_time(self):
@@ -286,6 +376,7 @@ class Plan:
         else:
             raise PlanError(f"unknown time step {t.freq}")
         sel = np.where((lab >= start) & (lab < end))[0]
+        sel = sel[sel >= ds.first]
         if len(sel) == 0:
             t0, t1 = ds.time_range
             raise PlanError(f"no data in the selected period; dataset covers {t0} .. {t1}")
@@ -296,6 +387,13 @@ class Plan:
         self.labels = pd.DatetimeIndex(labv[starts])
         self.p_start = starts + i0
         self.p_end = np.r_[starts[1:], i1 - i0] + i0
+        if t.freq != "none":
+            what = {"month": "month", "year": "year", "day": "day"}.get(t.freq, f"{t.hours}-hour period")
+            if np.any((local >= start) & (local < end) & (lab < start)):
+                self.warnings.append(f"the {what} your period starts in began before {start:%Y-%m-%d %H:%M}, so it is "
+                                     f"left out: the first one stored starts at {self.labels[0]:%Y-%m-%d %H:%M}")
+            if np.any(local[i0:i1] >= end):
+                self.warnings.append(f"the last {what} is stored whole, also the part after {t.end}")
         # incomplete edge periods (dataset ends mid-period, or tz offset at the dataset start)
         if t.freq != "none" and len(starts) > 2:
             lens = self.p_end - self.p_start
@@ -303,11 +401,18 @@ class Plan:
             if lens[-1] < typical * 0.9 or lens[0] < typical * 0.9:
                 self.warnings.append("the first/last period is incomplete (data available only for part of it)")
         step = ds.time_step() or pd.Timedelta(hours=1)
-        if local[0] > start or local[-1] + step < end:
+        if local[ds.first] > start or local[-1] + step < end:
             t0, t1 = ds.time_range
             self.warnings.append(f"the period was clipped to the available data ({t0} .. {t1} UTC)")
+        if ds.final_end is not None and times[i1 - 1] >= ds.final_end:
+            self.warnings.append(f"data from {ds.final_end:%Y-%m-%d} on is preliminary (ERA5T): it can still change")
         tc = self.time_vars[0].tc
         units, k, P = [], 0, len(self.labels)
+        if ds.arco:
+            m = self._unit_periods()
+            self.units = [Unit(n, k, min(P, k + m), int(self.p_start[k]), int(self.p_end[min(P, k + m) - 1]))
+                          for n, k in enumerate(range(0, P, m))]
+            return
         while k < P:
             boundary = (self.p_start[k] // tc + 1) * tc
             j = k + 1
@@ -326,6 +431,9 @@ class Plan:
                 vp.tiles = sorted({(int(i // vp.cy), int(j // vp.cx)) for i, j in zip(self.point_i, self.point_j)})
                 vp.groups = [vp.tiles]
                 continue
+            if self.ds.arco and vp.cy >= vp.var.shape[-2] and vp.cx >= vp.var.shape[-1]:
+                self._bands(vp, span if vp.var.kind != "static" else 1, budget)
+                continue
             rows = sorted(set((self.lat_idx // vp.cy).tolist()))
             cols = sorted(set((self.lon_idx // vp.cx).tolist()))
             vp.tiles = [(r, c) for r in rows for c in cols]
@@ -342,8 +450,18 @@ class Plan:
                         groups.append([(r, c) for c in cols[i:i + k]])
             vp.groups = groups
 
+    def _bands(self, vp: VarPlan, span: int, budget: float):
+        """One source tile holds the whole globe: processed in bands of rows small enough for the memory budget, each
+        a whole number of output chunks where possible."""
+        vp.tiles, vp.row0 = [(0, 0)], int(self.lat_idx.min())
+        n = int(self.lat_idx.max()) + 1 - vp.row0
+        fit = max(1, int(budget // (span * len(self.lon_idx) * 4 * 2)))
+        side = self.out_chunks(vp)[-2]
+        vp.band = n if fit >= n else fit // side * side or fit
+        vp.groups = [[(b, 0)] for b in sorted(set(vp.group_rows(self.lat_idx).tolist()))]
+
     def unit_chunks(self, u: Unit) -> list[tuple[str, int, int | None, int | None, int, int]]:
-        """Chunks unit ``u`` needs: (var, var_index, time_chunk, level_idx, ty, tx)."""
+        """Chunks unit ``u`` needs: (var, var_index, time_chunk, level_chunk, ty, tx)."""
         out = []
         for n, vp in enumerate(self.vars):
             if vp.var.kind == "static":
@@ -352,8 +470,9 @@ class Plan:
                 continue
             if u.static:
                 continue
+            lcs = sorted({i // vp.lc for i in vp.level_idx}) or [None]
             for t in range(u.s // vp.tc, (u.e - 1) // vp.tc + 1):
-                for li in (vp.level_idx or [None]):
+                for li in lcs:
                     out += [(vp.var.name, n, t, li, ty, tx) for ty, tx in vp.tiles]
         return out
 
@@ -368,8 +487,22 @@ class Plan:
         # chunks per variable (index), counted once: the size estimates need them for every layout shown
         per_var = Counter(c[1] for c in self.chunk_last_unit)
         self.chunks_per_var = {self.vars[n].var.name: k for n, k in per_var.items()}
-        self.raw_bytes = sum(k * int(np.prod(self.vars[n].var.chunks)) * self.vars[n].var.decoder().dtype.itemsize
-                             for n, k in per_var.items())
+        self.raw_per_var = {self.vars[n].var.name: k * int(np.prod(self.vars[n].var.chunks))
+                            * self.vars[n].var.decoder().dtype.itemsize for n, k in per_var.items()}
+        if self.ds.arco:  # only parts of chunks; every level chunk of a variable is read as often as the others
+            for n, k in per_var.items():
+                raw = [r for (i, _), r in self.chunk_raw.items() if i == n]
+                self.raw_per_var[self.vars[n].var.name] = k * sum(raw) / len(raw)
+            unit = max(sum(self.chunk_raw[c[1], c[3]] for c in ch) for ch in self.unit_needs) * arco.COMPRESSION
+            if unit > self.spec.download.max_spool_gb * 1e9:
+                self.warnings.append(f"each period needs about {unit / 1e9:,.0f} GB of temporary disk space: its hours "
+                                     f"are all downloaded before it is averaged")
+        self.raw_bytes = sum(self.raw_per_var.values())
+
+    @property
+    def compression(self) -> float:
+        """Typical compressed / raw size of the source's chunks."""
+        return arco.COMPRESSION if self.ds.arco else DEFAULT_COMPRESSION
 
     # ------------------------------------------------------------ output layout
     @property
@@ -423,7 +556,7 @@ class Plan:
 
     # ------------------------------------------------------------ summary
     def summary(self, bytes_per_chunk: float | None = None, throughput: float | None = None) -> dict:
-        dl = self.n_requests * bytes_per_chunk if bytes_per_chunk else self.raw_bytes * DEFAULT_COMPRESSION
+        dl = self.n_requests * bytes_per_chunk if bytes_per_chunk else self.raw_bytes * self.compression
         d = {
             "requests": self.n_requests,
             "download_bytes_est": dl,

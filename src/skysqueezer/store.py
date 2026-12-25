@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import math
 import shutil
+import socket
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from zarr.codecs import BloscCodec
 from . import __version__, regrid
 from .http import Fatal
 from .planner import Plan
+from .util import read_json
 
 
 
@@ -50,8 +52,58 @@ def open_repo(path: Path) -> ic.Repository | None:
     return ic.Repository.open(st) if ic.Repository.exists(st) else None
 
 
+def job_of(path: Path) -> str | None:
+    """The job whose layout a repository holds; None when there is no repository or its layout was never committed."""
+    try:
+        repo = open_repo(path) if path.is_dir() else None
+        return zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get("edh_job_id") if repo else None
+    except (FileNotFoundError, KeyError, ic.IcechunkError):
+        return None
+
+
+def foreign_zarr(path: Path, job_id: str | None) -> bool:
+    """Whether ``path`` holds anything that is not the exported Zarr store of job ``job_id``: never replaced."""
+    path = Path(path)
+    if not os.path.lexists(path):
+        return False
+    if path.is_symlink() or not path.is_dir():
+        return True
+    if not any(path.iterdir()):
+        return False
+    meta = read_json(path / "zarr.json", {}, dict)
+    attrs = meta.get("attributes") if isinstance(meta.get("attributes"), dict) else {}
+    return not job_id or attrs.get("edh_job_id") != job_id
+
+
+def creating(path: Path, job_id: str) -> Path:
+    """Where the repository ``path`` is made before it gets its name."""
+    return path.with_name(f".{path.name}.{job_id}.creating")
+
+
 def create_repo(path: Path, plan: Plan, job_id: str) -> ic.Repository:
+    """A new repository with the job's empty layout. It is made under another name and renamed once complete: a job
+    stopped here (killed, disk full) finds no half-made repository when it resumes."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = creating(path, job_id)
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    try:
+        _create_repo(tmp, plan, job_id)
+        try:
+            if path.is_dir():
+                path.rmdir()  # empty, checked by the caller: Windows does not rename onto a folder
+            tmp.rename(path)
+        except OSError as e:
+            if job_of(path) not in (None, job_id):  # two jobs with one name, started together
+                raise RuntimeError(f"{path} belongs to another job ({job_of(path)}); choose another output name") from e
+            raise
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return open_repo(path)
+
+
+def _create_repo(path: Path, plan: Plan, job_id: str) -> ic.Repository:
     repo = ic.Repository.create(ic.local_filesystem_storage(str(path)))
     s = repo.writable_session("main")
     g = zarr.open_group(s.store, mode="w", zarr_format=3, attributes=root_attrs(plan, job_id))
@@ -199,6 +251,9 @@ def _write_layout(g: zarr.Group, plan: Plan) -> None:
         vals, units = _time_encoding(plan)
         attrs = {"units": units, "calendar": "proleptic_gregorian", "standard_name": "time",
                  "axis": "T"}
+        if t.freq == "none" and t.tz_offset:
+            attrs["long_name"] = f"local time (UTC{t.tz_offset:+d})"
+            attrs["comment"] = f"local time, not UTC: subtract {t.tz_offset} h to get UTC"
         if t.freq != "none":
             attrs["long_name"] = "start of the aggregation period"
             if t.tz_offset:
@@ -265,6 +320,38 @@ def _write_level_coord(g: zarr.Group, plan: Plan) -> None:
     a[:] = lv
 
 
+def _cell_methods(plan: Plan, vp, stat: str) -> str | None:
+    """The CF ``cell_methods`` of one output: its statistic in time, and in space for a regridded store."""
+    out = []
+    if getattr(plan, "regridded", False):
+        out.append(f"area: {'mean' if regrid.averages(vp.var.name, vp.var.attrs) else 'point'}")
+    if stat != "none":
+        t = plan.spec.time
+        method = {"first": "point", "min": "minimum", "max": "maximum"}.get(stat, stat)
+        out.append(f"valid_time: {method} (interval: {CELL[t.freq].format(h=t.hours)})")
+    if out:
+        return " ".join(out)
+    return vp.var.attrs.get("cell_methods") if "cell_methods" in KEEP_ATTRS else None
+
+
+def laid_out_differently(repo: ic.Repository, plan: Plan, whole: bool = True) -> str | None:
+    """Why a job cannot go on writing into the store it began: a version of the app that lays it out in another way
+    (cells, times, default statistics) made it. ``whole`` False: an extended store, longer than the job's period."""
+    g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    what = None
+    for vp in plan.vars:
+        for stat, name in zip(vp.stats, vp.out_names):
+            if name not in g:
+                continue
+            want, skip = tuple(plan.out_shape(vp)), 0 if whole or vp.var.kind == "static" else 1
+            if tuple(g[name].shape)[skip:] != want[skip:]:
+                what = "other cells or times"
+            elif stat != "none" and g[name].attrs.get("cell_methods") != _cell_methods(plan, vp, stat):
+                what = f"another statistic of {name} ({g[name].attrs.get('cell_methods')})"
+    return what and (f"this job was begun by another version of SkySqueezer, which stored {what}: it cannot be "
+                     "continued without mixing the two. Clone it and start it again under another name")
+
+
 def _write_vars(g: zarr.Group, plan: Plan) -> None:
     spec = plan.spec
     t = spec.time
@@ -274,16 +361,12 @@ def _write_vars(g: zarr.Group, plan: Plan) -> None:
         base = {k: src[k] for k in KEEP_ATTRS if k in src}
         for stat, name in zip(vp.stats, vp.out_names):
             attrs = dict(base, source_variable=vp.var.name, source_dataset=spec.dataset)
-            if stat not in ("none",):
-                interval = CELL[t.freq].format(h=t.hours)
-                method = "point" if stat == "first" else ("minimum" if stat == "min" else
-                                                           "maximum" if stat == "max" else stat)
-                attrs["cell_methods"] = f"valid_time: {method} (interval: {interval})"
-                if stat != "first":
-                    attrs["long_name"] = f"{base.get('long_name', vp.var.name)}, {stat} over {interval}"
-            if getattr(plan, "regridded", False):
-                how = "mean" if regrid.averages(vp.var.name, src) else "point"
-                attrs["cell_methods"] = f"area: {how} {attrs.get('cell_methods', '')}".strip()
+            if stat not in ("none", "first"):
+                attrs["long_name"] = (f"{base.get('long_name', vp.var.name)}, {stat} over "
+                                      f"{CELL[t.freq].format(h=t.hours)}")
+            cells = _cell_methods(plan, vp, stat)
+            if cells:
+                attrs["cell_methods"] = cells
             if coords:
                 attrs["coordinates"] = coords
             g.create_array(name, shape=plan.out_shape(vp), chunks=plan.out_chunks(vp),
@@ -516,7 +599,7 @@ def merge_extension(repo: ic.Repository, job_id: str, memory_gb: float = 16.0, p
             if progress:
                 progress(n, total)
     del g[STAGE]
-    ext[job_id] = {**rec, "merged": True}
+    ext[job_id] = {**rec, "merged": True}  # "finished" comes with the attributes, ``update_extended_attrs``
     g.attrs["edh_extensions"] = ext
     s.commit(f"merge the extension of job {job_id}")
     return total
@@ -542,8 +625,53 @@ def update_extended_attrs(repo: ic.Repository, plan: Plan, job_id: str, extra: d
     }
     if extra:
         attrs.update(extra)
+    ext = g.attrs.get("edh_extensions") or {}
+    if job_id in ext:
+        rec = {k: v for k, v in ext[job_id].items() if k not in ("host", "job_dir")}
+        attrs["edh_extensions"] = {**ext, job_id: {**rec, "finished": True}}
     g.attrs.update(attrs)
     s.commit("job extension complete")
+
+
+def unfinished_extension(repo: ic.Repository) -> str | None:
+    """The job whose extension of this store stopped halfway: its periods are there, not all with data."""
+    return _unfinished(zarr.open_group(repo.readonly_session("main").store, mode="r"))
+
+
+def _unfinished(g: zarr.Group) -> str | None:
+    for job, rec in (g.attrs.get("edh_extensions") or {}).items():
+        # stores extended before "finished" was recorded: only a staged one tells
+        if rec.get("finished") is False or ("finished" not in rec and rec.get("staged") and not rec.get("merged")):
+            return job
+    return None
+
+
+def undo_extension(repo: ic.Repository, job_id: str) -> bool:
+    """Put a store back as it was before an extension that never finished. False when there is nothing to undo.
+    No other job can have written to it since (``check_extension`` refuses while an extension is unfinished)."""
+    now = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get("edh_extensions") or {}
+    rec = now.get(job_id) or {}
+    if rec.get("finished") is not False or not rec.get("base"):
+        return False
+    before = zarr.open_group(repo.readonly_session(snapshot_id=rec["base"]).store, mode="r")
+    if set(before.attrs.get("edh_extensions") or {}) != set(now) - {job_id}:
+        return False
+    repo.reset_branch("main", rec["base"])
+    return True
+
+
+def undo_abandoned(repo: ic.Repository) -> str | None:
+    """Take back an unfinished extension nobody can resume: its job folder was on this machine and is gone (deleted
+    while the store's disk was away, or by hand). Returns that job."""
+    g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    job = _unfinished(g)
+    rec = g.attrs["edh_extensions"][job] if job else {}
+    if not rec.get("job_dir") or rec.get("host") != socket.gethostname():
+        return None
+    folder = Path(rec["job_dir"])
+    if folder.exists() or not folder.parent.is_dir():  # the whole jobs folder away: a disk not connected
+        return None
+    return job if undo_extension(repo, job) else None
 
 
 def inspect_icechunk_for_extend(target_path: Path | str) -> dict:
@@ -604,6 +732,7 @@ def inspect_icechunk_for_extend(target_path: Path | str) -> dict:
             "time_len": time_len,
             "time_units": vt_units,
             "step_seconds": int(step_delta.total_seconds()),
+            **_next_periods(t_start, t_end, step_delta, job_meta.get("time")),
             "variables": list(vars_info.keys()),
             "vars_info": vars_info,
         }
@@ -611,16 +740,90 @@ def inspect_icechunk_for_extend(target_path: Path | str) -> dict:
         return {"ok": False, "error": f"failed to read {ic_path}: {e}"}
 
 
+def _next_periods(first: pd.Timestamp, last: pd.Timestamp, step: pd.Timedelta, time) -> dict:
+    """Where an extension goes on: the start of the period after the last one, and the last hour before the first.
+    Months and years have different lengths, so the spacing of the stored times is not enough."""
+    freq = time.get("freq") if isinstance(time, dict) else None
+    n = {"month": pd.DateOffset(months=1), "year": pd.DateOffset(years=1), "day": pd.Timedelta(days=1)}.get(freq)
+    if n is None:
+        n = pd.Timedelta(hours=int(time.get("hours") or 6)) if freq == "hours" else step
+    before = first - (step if freq in (None, "none") else pd.Timedelta(hours=1))
+    return {"next_start": (last + n).isoformat(), "prev_end": before.isoformat()}
+
+
 def check_extension(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str) -> str | None:
     """Why ``plan`` cannot be appended to ``repo`` (None when it can). Checked before anything is resized.
     A combined job passes the plans of all its parts: each must fit."""
-    if isinstance(plan, list):
-        for p in plan:
-            why = check_extension(repo, p, direction)
-            if why:
-                return f"{p.spec.dataset}: {why}" if len(plan) > 1 else why
-        return None
     g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+    other = _unfinished(g)
+    if other:
+        return (f"the extension by job {other} is not finished, and its period is still partly empty: resume that job, "
+                "or delete it to put the store back as it was before")
+    if not isinstance(plan, list) or len(plan) == 1:
+        return _check_extension(g, plan[0] if isinstance(plan, list) else plan, direction) or _left_behind(
+            g, plan if isinstance(plan, list) else [plan])
+    for p in plan:
+        why = _check_extension(g, p, direction)
+        if why:
+            return f"{p.spec.dataset}: {why}"
+    return _left_behind(g, plan)
+
+
+def extension_gap(repo: ic.Repository, plan: Plan, direction: str) -> str | None:
+    """What to say when periods are missing between the store and the new ones."""
+    vt = zarr.open_group(repo.readonly_session("main").store, mode="r")["valid_time"]
+    unit, _, origin = vt.attrs.get("units", "").partition(" since ")
+    old = pd.Timestamp(origin) + pd.to_timedelta(vt[:], unit="min" if unit == "minutes" else "h")
+    a, b = (old, plan.labels) if direction == "forward" else (plan.labels, old)
+    axis = a if len(a) > 1 else b
+    step = axis[1] - axis[0] if len(axis) > 1 else pd.Timedelta(hours=1)
+    t = plan.spec.time
+    follows = pd.Timestamp(_next_periods(a[0], a[-1], step, {"freq": t.freq, "hours": t.hours})["next_start"])
+    if b[0] <= follows:
+        return None
+    return (f"the store will have a gap: nothing between {str(a[-1])[:16]} and {str(b[0])[:16]} (these times are left "
+            "out, not filled with missing values)")
+
+
+def _left_behind(g: zarr.Group, plans: "list[Plan]") -> str | None:
+    """Every variable along time must grow together: one left out would no longer fit the time axis."""
+    new = {n for p in plans for vp in p.vars for n in vp.out_names}
+    old = [n for n, a in g.arrays() if n != "valid_time" and "valid_time" in (a.metadata.dimension_names or ())
+           and n not in new]
+    if old:
+        return (f"the store also holds {', '.join(sorted(old))}, which this job does not download: every variable of "
+                "a store must be extended together, with the same statistics")
+    return None
+
+
+def _same_periods(g: zarr.Group, plan: Plan) -> str | None:
+    """Why the time step or statistics of ``plan`` do not continue the store's (hourly values after daily means, a
+    maximum after a mean ... under one name)."""
+    t = plan.spec.time
+    job = g.attrs.get("edh_job")
+    old = job.get("time") if isinstance(job, dict) else None
+    if isinstance(old, dict):
+        def says(freq, hours, tz):
+            step = "as stored" if freq == "none" else f"every {hours} hours" if freq == "hours" else f"one per {freq}"
+            return step + (f", UTC{tz:+d}" if tz else "")
+
+        have = (old.get("freq", "none"), old.get("hours", 6), old.get("tz_offset") or 0)
+        want = (t.freq, t.hours, t.tz_offset)
+        if have[0] != want[0] or have[2] != want[2] or (want[0] == "hours" and have[1] != want[1]):
+            return f"the store's time step is {says(*have)}, this job's {says(*want)}: they must be the same"
+    for vp in plan.vars:
+        for stat, name in zip(vp.stats, vp.out_names):
+            source = g[name].attrs.get("source_dataset")
+            if source and source != plan.spec.dataset:
+                return f"{name} in the store comes from another dataset ({source}, not {plan.spec.dataset})"
+            a, b = g[name].attrs.get("cell_methods"), _cell_methods(plan, vp, stat)
+            if a != b:
+                return (f"{name} holds other values in the store ({a or 'instants, as stored'}) than in this job "
+                        f"({b or 'instants, as stored'}): use the same statistics")
+    return None
+
+
+def _check_extension(g: zarr.Group, plan: Plan, direction: str) -> str | None:
     if direction not in ("forward", "backward"):
         return f"unknown extension direction {direction!r}"
     if "valid_time" not in g:
@@ -631,6 +834,9 @@ def check_extension(repo: ic.Repository, plan: "Plan | list[Plan]", direction: s
                 f"holds")
     if plan.out_periods == 0:
         return "the new period is empty"
+    why = _same_periods(g, plan)
+    if why:
+        return why
     if plan.points is not None:
         n = len(plan.points)
         if "point" not in g or g["point"].shape[0] != n:
@@ -640,6 +846,8 @@ def check_extension(repo: ic.Repository, plan: "Plan | list[Plan]", direction: s
             return f"the target store has no '{name}' coordinate"
         have = np.asarray(g[name][:], dtype="f8")
         want = np.asarray(want, dtype="f8")
+        if name == "longitude" and have.shape == want.shape:  # -180 and 180 are one meridian
+            want = have + (want - have + 180) % 360 - 180
         if have.shape != want.shape or not np.allclose(have, want, equal_nan=True):
             return (f"the area differs from the target store ({name}: {have.size} values in the store, "
                     f"{want.size} in this job): use the same area and grid as the store")
@@ -695,11 +903,12 @@ def _shift_later(arr, old_len: int, by: int, budget_bytes: float) -> None:
 
 
 def extend_repo(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str, job_id: str | None = None,
-                memory_gb: float = 16.0) -> dict:
+                memory_gb: float = 16.0, job_dir: Path | None = None) -> dict:
     """Make room for the new periods in every array of ``plan`` (all the parts' plans for a combined job), in
     one commit. A backward extension moves the old data later in time within ``memory_gb``."""
     plans = plan if isinstance(plan, list) else [plan]
     plan = plans[0]
+    base = repo.lookup_branch("main")
     s = repo.writable_session("main")
     g = zarr.open_group(s.store, mode="r+")
     vt = g["valid_time"]
@@ -752,7 +961,11 @@ def extend_repo(repo: ic.Repository, plan: "Plan | list[Plan]", direction: str, 
             sub.create_array(n, shape=(new_len, *a.shape[1:]), dtype=a.dtype, chunks=p.out_chunks(vp),
                              fill_value=a.fill_value, compressors=a.compressors,
                              dimension_names=a.metadata.dimension_names)
-    result = {"old_len": old_len, "new_len": new_len, "offset": offset, "direction": direction, "staged": staged}
+    result = {"old_len": old_len, "new_len": new_len, "offset": offset, "direction": direction, "staged": staged,
+              "finished": False, "base": base}
+    if job_dir:  # until it is finished: see ``undo_abandoned``
+        result |= {"host": socket.gethostname(), "job_dir": str(Path(job_dir).resolve())}
+    g.attrs["edh_status"] = "incomplete"  # until ``update_extended_attrs``
     if job_id:  # same commit as the resize, so it is all-or-nothing
         g.attrs["edh_extensions"] = {**(g.attrs.get("edh_extensions") or {}), job_id: result}
     s.commit(f"initialize {direction} time extension ({new_len} periods)")
@@ -903,6 +1116,10 @@ def export_zarr(repo: ic.Repository, out: Path, progress=None, consolidated: boo
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+    if foreign_zarr(out, zarr.open_group(src, mode="r").attrs.get("edh_job_id")):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise Fatal(f"{out} exists and is not this job's store: it is not replaced (the data is in the Icechunk "
+                    "repository; move that folder away and resume or export again)")
     if out.exists():
         shutil.rmtree(out)
     tmp.rename(out)

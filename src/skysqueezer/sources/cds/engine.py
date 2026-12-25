@@ -30,6 +30,7 @@ import shutil
 import signal
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +59,7 @@ DOWNLOADS = 2  # result files downloaded at once
 RETRY_WAIT = 30.0  # seconds before a failed download is tried again
 DOWNLOAD_ATTEMPTS = 5  # failed downloads of one result before it is asked for again (a new link)
 RELINKS = 2  # new links asked for one result before its download failures stop the job
+SENT_BEFORE, SENT_AFTER = -120, 900  # s: a CDS job made this long around a submission can be its (clocks differ, retries)
 SHAPES_CHECKED = 12  # costing calls per plan at most (one per distinct request size)
 SLAB_SHARE = 6  # one slab of source steps may use this share of the memory budget (decoding, cutting and
 # reducing hold a few copies of it)
@@ -148,12 +150,50 @@ class Ledger:
         return out
 
 
+def claimed_elsewhere(job_dir: Path) -> set[str]:
+    """The CDS jobs that the other jobs of this jobs folder have in their ledgers."""
+    out = set()
+    for p in Path(job_dir).resolve().parent.glob("*/requests.json"):
+        if p.parent.name != Path(job_dir).name:
+            out |= {e["job_id"] for e in Ledger(p).entries if e.get("job_id")}
+    return out
+
+
+def _utc(text) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+async def find_submission(c: CDSClient, dataset: str, e: dict, known: set, jobs: list) -> str | None:
+    """The CDS job of request ``e``, whose submission was cut short before the ledger was written. The account can
+    have others asking for the same (another job, a script): only one made when this one was sent counts, and
+    ``known`` holds those that belong to somebody else."""
+    inputs, sent = e["inputs"], _utc(e.get("submitted_at"))
+    for j in jobs:
+        if j.get("processID") != dataset or j["jobID"] in known:
+            continue
+        made = _utc(j.get("created"))
+        if sent is None or made is None or not SENT_BEFORE <= (made - sent).total_seconds() <= SENT_AFTER:
+            continue
+        try:
+            full = await c.job(j["jobID"], request=True)
+        except CDSError:
+            continue
+        ids = ((full.get("metadata") or {}).get("request") or {}).get("ids") or {}
+        if canonical(ids) == inputs:
+            return j["jobID"]
+    return None
+
+
 def dismiss_waiting(job_dir: Path) -> int:
     """Remove from the CDS the requests a stopped job left waiting there (a cancel when no worker runs: a paused or
     crashed job keeps its place in the queue, a cancelled one must not). Returns how many were dismissed."""
     job_dir = Path(job_dir)
     led = Ledger(job_dir / "requests.json")
-    waiting = [e for e in led.entries if e["state"] == "queued" and e.get("job_id")]
+    waiting = [e for e in led.entries if e["state"] == "submitting" or e["state"] == "queued" and e.get("job_id")]
     if not waiting:
         return 0
     st = read_json(job_dir / "state.json", {}, dict)
@@ -162,9 +202,15 @@ def dismiss_waiting(job_dir: Path) -> int:
 
     async def go():
         async with CDSClient(key.secret, retries=2) as c:
+            jobs = await c.jobs(limit=100, max_pages=2) if any(e["state"] == "submitting" for e in waiting) else []
+            known = {e["job_id"] for e in led.entries if e.get("job_id")} | claimed_elsewhere(job_dir)
             for e in waiting:
                 try:
-                    await c.delete(e["job_id"])
+                    job = e.get("job_id") if e["state"] == "queued" else \
+                        await find_submission(c, led.dataset, e, known, jobs)
+                    if job:
+                        known.add(job)
+                        await c.delete(job)
                 except CDSError:
                     pass  # already finished or gone: nothing left to remove
                 led.set(e, state="planned", job_id=None, status=None)
@@ -257,6 +303,14 @@ class CdsEngine(Engine):
         spec = self.spec
         self.output = CdsOutput.load(self.cds_plan, self.dir)
         self.repo = None
+        if self.output is not None and not self.state["units_done"]:
+            # stopped while the stores were being created (disk full, killed): nothing is in them yet, start over
+            mine = [p for p in (x.icechunk_path for x in spec.stores()) if store.job_of(p) == self.job_id]
+            if len(mine) < len(spec.stores()):
+                for p in mine:
+                    shutil.rmtree(p)
+                CdsOutput.forget(self.dir)
+                self.output = None
         if self.output is not None:
             repos = []
             for tag, x in zip(TAGS, spec.stores()):
@@ -264,11 +318,15 @@ class CdsEngine(Engine):
                 if repos[-1] is None and not self._exported(tag, x):
                     raise Fatal(f"{x.icechunk_path} is missing: the job cannot continue (delete it and start again)")
             self.repo, self.copy_repo = (*repos, None)[:2]
+            for p, repo in zip(store_plans(self.output), repos):
+                if repo is not None and (why := store.laid_out_differently(repo, p)):
+                    raise Fatal(why)
         else:
             for x in spec.stores():
                 if x.icechunk_path.exists() and any(x.icechunk_path.iterdir()):
                     raise Fatal(f"{x.icechunk_path} exists and is not this job's repository; choose another output "
                                 f"name")
+                self.check_zarr_free(x)
         self.plan = self.output
 
     def _create_stores(self, out: CdsOutput):
@@ -469,20 +527,9 @@ class CdsEngine(Engine):
             if not pending:
                 return
             jobs = await c.jobs(limit=100, max_pages=2)
-            known = {e["job_id"] for e in led.entries if e.get("job_id")}
+            known = {e["job_id"] for e in led.entries if e.get("job_id")} | claimed_elsewhere(self.dir)
             for e in pending:
-                found = None
-                for j in jobs:
-                    if j.get("processID") != led.dataset or j["jobID"] in known:
-                        continue
-                    try:
-                        full = await c.job(j["jobID"], request=True)
-                    except CDSError:
-                        continue
-                    ids = ((full.get("metadata") or {}).get("request") or {}).get("ids") or {}
-                    if canonical(ids) == e["inputs"]:
-                        found = j["jobID"]
-                        break
+                found = await find_submission(c, led.dataset, e, known, jobs)
                 if found:
                     known.add(found)
                     led.set(e, state="queued", job_id=found)
@@ -506,13 +553,16 @@ class CdsEngine(Engine):
                     continue
                 status = j.get("status")
                 if status != e.get("status"):
+                    if status not in ("accepted", "running", "successful", "failed", "rejected"):
+                        self.log.warning(f"request {e['index'] + 1}: the CDS says {status!r}")
                     led.set(e, status=status, started=j.get("started"))
                     changed = True
                 if status == "successful":
                     try:
                         res = await c.results(e["job_id"])
-                    except ResultsExpired:
-                        led.set(e, state="planned", job_id=None)
+                    except ResultsExpired as err:
+                        expired(e, err)
+                        changed = True
                         continue
                     except JobFailed as err:
                         await failed(c, e, str(err))
@@ -525,6 +575,9 @@ class CdsEngine(Engine):
                                   f"({human_bytes(res.get('file:size') or 0)})")
                 elif status in ("failed", "rejected"):
                     await failed(c, e, await c.failure(e["job_id"]))
+                elif status in ("dismissed", "deleted"):  # removed on the CDS website: it will never finish
+                    await failed(c, e, f"the request was {status} on the CDS")
+                    changed = True
             return changed
 
         async def failed(c, e, why: str):
@@ -580,6 +633,9 @@ class CdsEngine(Engine):
                     led.set(e, state="failed", error=str(err)[:500])
                     fatal(f"request {e['index'] + 1} refused by the CDS: {err}")
                     break
+                except AuthError:  # refused (key, licence): nothing was queued
+                    led.set(e, state="planned")
+                    raise
                 led.set(e, state="queued", job_id=j["jobID"], status=j.get("status"))
                 stats["submitted"] += 1
                 active += 1
@@ -588,6 +644,18 @@ class CdsEngine(Engine):
                               f"({e['start'][:10]} .. {e['end'][:10]}, {e['fields']:,} fields)"
                               + (": served from the CDS cache" if j.get("status") == "successful" else ""))
             return changed
+
+        def expired(e: dict, err: Exception):
+            """The result is gone: ask for it again, but not forever (a firewall or proxy that refuses the file
+            server looks the same as an expired link)."""
+            n = e.get("relinks", 0) + 1
+            if n > RELINKS:
+                led.set(e, state="planned", job_id=None, href=None, relinks=0)
+                fatal(f"request {e['index'] + 1}: the CDS gave {n} results that could not be fetched ({err}); is its "
+                      "file server blocked by a firewall or proxy?")
+                return
+            self.log.warning(f"request {e['index'] + 1}: the result expired; asking for it again")
+            led.set(e, state="planned", job_id=None, href=None, relinks=n)
 
         async def download(c: CDSClient, e: dict):
             try:
@@ -598,9 +666,8 @@ class CdsEngine(Engine):
                 led.set(e, state="downloaded", file=str(dest), downloaded_at=now_iso(), relinks=0)
                 self.log.info(f"request {e['index'] + 1}: downloaded {human_bytes(n)}")
                 await loop.run_in_executor(None, check_ready)
-            except ResultsExpired:
-                self.log.warning(f"request {e['index'] + 1}: the result expired; asking for it again")
-                led.set(e, state="planned", job_id=None, href=None)
+            except ResultsExpired as err:
+                expired(e, err)
             except CDSError as err:
                 n = e.get("dl_failures", 0) + 1
                 if n >= DOWNLOAD_ATTEMPTS and e.get("relinks", 0) >= RELINKS:
@@ -616,6 +683,10 @@ class CdsEngine(Engine):
                     led.set(e, dl_failures=n)
                     self.log.warning(f"request {e['index'] + 1}: download failed ({err}); trying again")
                     await asyncio.sleep(RETRY_WAIT)
+            except Exception as err:  # noqa: BLE001 - this computer's fault (disk full, unwritable): not retried
+                self.log.exception(f"request {e['index'] + 1}: cannot save the result: {err}")
+                fatal(f"request {e['index'] + 1}: cannot save the result: {type(err).__name__}: {err} (it stays on "
+                      "the CDS for some days: resume the job once this is solved)")
             finally:
                 q["downloading"].discard(e["index"])
                 wake.set()
@@ -736,8 +807,8 @@ class CdsEngine(Engine):
                               requests={k: c.get(k, 0) for k in ("planned", "submitting", "queued", "ready",
                                                                  "downloaded", "done", "failed")})
 
-        ws = asyncio.create_task(watch_stop())
-        tk = asyncio.create_task(ticker())
+        ws = self._guard(asyncio.create_task(watch_stop()), "job control")
+        tk = self._guard(asyncio.create_task(ticker()), "progress")
         await queue_loop()
         if proc is not None:
             await loop.run_in_executor(None, proc.join)
@@ -758,6 +829,11 @@ class CdsEngine(Engine):
             raise Fatal("the first result file holds no GRIB fields")
         g = grib.grid(files[0], msgs[0])
         variables = CdsOutput.describe_variables(msgs, self.cds_plan)
+        wanted = self.cds_plan.variables
+        if len(variables) < len(wanted):
+            lost = [v for v in wanted if v not in {x.get("form_name") for x in variables}]
+            raise Fatal(f"the CDS delivered {len(variables)} of the {len(wanted)} selected variables in the first "
+                        f"result (missing: {', '.join(lost)}): start the period later or leave them out")
         unmatched = [v for v in self.cds_plan.variables if v not in {x.get("form_name") for x in variables}]
         if unmatched and any(self.spec.time.stats.get(v) for v in unmatched):
             self.log.warning(f"could not tell which GRIB field is {', '.join(unmatched)}: their statistics use "
@@ -779,14 +855,27 @@ class CdsEngine(Engine):
         self._ensure_output(files)
         out = self.output
         steps = out.instants[u.s:u.e]
-        tidx = {pd.Timestamp(t): i for i, t in enumerate(steps)}
+        # a monthly or yearly mean is stamped at some hour of its first days (accumulations not as the others)
+        kind = {"ym": "M", "y": "Y"}.get(self.desc["time"]["kind"])
+
+        def stamp(t):
+            return pd.Timestamp(t) if kind is None else pd.Timestamp(t).to_period(kind)
+
+        tidx = {stamp(t): i for i, t in enumerate(steps)}
         level_kind = {vp.var.param: vp.var.kind == "level" for vp in out.vars}
         groups: dict[tuple, dict[int, tuple]] = {}
         for f in files:
             for m in grib.index(f):
-                i = tidx.get(pd.Timestamp(m.valid))
+                i = tidx.get(stamp(m.valid))
                 if i is None:  # outside the job's period (a month asked for whole): not stored
                     continue
+                if m.param not in level_kind:
+                    raise Fatal(f"the CDS delivered {m.cf_name or m.short_name} ({m.name}) for {m.valid} but not in the "
+                                "first result, which the store was made from: make a separate job for it")
+                if not grib.on_grid(m, out.grid):
+                    raise Fatal(f"the CDS delivered {m.cf_name or m.short_name} on another grid ({m.nj} x {m.ni} "
+                                f"points) than the store's ({out.grid.shape[0]} x {out.grid.shape[1]}): make a "
+                                "separate job for it, or choose a grid spacing for the whole job")
                 key = (m.param, float(m.level) if level_kind.get(m.param) else None)
                 got = groups.setdefault(key, {})
                 if i in got:

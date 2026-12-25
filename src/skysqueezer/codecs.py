@@ -18,6 +18,15 @@ DTYPES = {
 }
 
 
+def chunk_key(meta: dict, index: tuple) -> str:
+    """The name of a chunk below its array: ``c/0/1`` (Zarr v3) or ``0.1`` (Zarr v2)."""
+    enc = meta.get("chunk_key_encoding") or {}
+    conf = enc.get("configuration") or {}
+    if enc.get("name") == "v2":
+        return conf.get("separator", ".").join(map(str, index)) or "0"
+    return conf.get("separator", "/").join(["c", *map(str, index)])
+
+
 class ChunkDecoder:
     def __init__(self, meta: dict):
         self.shape = tuple(meta["chunk_grid"]["configuration"]["chunk_shape"])
@@ -41,6 +50,8 @@ class ChunkDecoder:
         self.dtype = np.dtype(endian + DTYPES[dt])
         fv = meta.get("fill_value")
         self.fill = np.nan if fv in ("NaN", None) else fv
+        # one Blosc frame in the array's order: a part of the chunk can be read on its own (see ``partial``)
+        self.sliceable = [c["name"] for c in meta["codecs"]] == ["bytes", "blosc"]
 
     def decode(self, raw: bytes) -> np.ndarray:
         buf = raw

@@ -16,13 +16,17 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+import aiohttp
+
 from . import (__version__, catalog, chunking, cpulimit, keys, netstore, projection, quota, runner, sample, sources,
                sshconfig, store)
 from .gui import structure
 from .http import RequestCounter
 from .job import JobSpec, resolve_names
 from .planner import Plan, PlanError, combined_summary, store_plans
+from .sources import arco
 
+NETWORK_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError)
 _DATASETS: dict[str, catalog.Dataset] = {}
 _STORE_CACHE: dict = {}
 _LOCK = threading.Lock()
@@ -57,7 +61,7 @@ def sources_list() -> list[dict]:
 
 def keys_list() -> dict:
     """Every key; ``default`` is the Earth Data Hub default, ``defaults`` the default of each source."""
-    return {"default": keys.default_name(), "defaults": {p: keys.default_name(p) for p in sources.SOURCES},
+    return {"default": keys.default_name(), "defaults": {p: keys.default_name(p) for p, s in sources.SOURCES.items() if s.needs_key},
             "keys": [_key_row(k) for k in keys.list_keys()]}
 
 
@@ -117,6 +121,8 @@ def key_calibrate(name: str, used: int) -> dict:
 
 def collections(source: str = sources.EDH) -> list[dict]:
     """The dataset groups of a source: Earth Data Hub collections, or Climate Data Store product types."""
+    if source == sources.ARCO:
+        return arco.COLLECTIONS
     if sources.get(source).id == sources.CDS:
         from .sources.cds import catalog as cds_catalog
 
@@ -125,6 +131,8 @@ def collections(source: str = sources.EDH) -> list[dict]:
 
 
 def datasets(collection: str, source: str = sources.EDH) -> list[dict]:
+    if source == sources.ARCO:
+        return arco.DATASETS
     if sources.get(source).id == sources.CDS:
         from .sources.cds import catalog as cds_catalog
 
@@ -178,20 +186,20 @@ def cds_options(dataset: str, selection: dict) -> dict:
     return cds_catalog.option_state(cds_catalog.describe(dataset), cds_catalog.constraints(dataset), selection)
 
 
-def dataset_load(info: dict, key: str, refresh: bool = False) -> dict:
-    k = keys.get_key(key)
+def dataset_load(info: dict, key: str | None, refresh: bool = False) -> dict:
+    k = keys.get_key(key, info.get("source") or sources.EDH)
     url = info["url"]
     with _LOCK:
         ds = _DATASETS.get(url)
     if ds is None or refresh:
-        ds = catalog.load_dataset(url, k.secret, counter=RequestCounter(k.fingerprint), refresh=refresh, info=info)
+        ds = catalog.load_dataset(url, k.secret, counter=keys.counter(k), refresh=refresh, info=info)
         with _LOCK:
             _DATASETS[url] = ds
     return {"summary": ds.summary(),
             "variables": [{"name": v.name, "long_name": v.long_name, "units": v.units, "kind": v.kind,
                            "default_stat": v.default_stat(), **_grib(v.attrs)}
                           for v in ds.variables.values() if v.kind != "unsupported"],
-            "levels": None if ds.levels is None else ds.levels.tolist(),
+            "levels": None if ds.levels is None else ds.levels.tolist(), "level_dim": ds.meta.level_dim,
             "projection": projection.latlon(projection.regional_extent(ds.lat, ds.lon))}
 
 
@@ -252,7 +260,7 @@ def _part_plans(s: JobSpec) -> list[Plan]:
 def _grib(a: dict) -> dict:
     """What a variable's GRIB attributes say about it (for the variable's info pop-up)."""
     std = a.get("standard_name")
-    return {"param_id": a.get("GRIB_paramId"), "short_name": a.get("GRIB_shortName"),
+    return {"param_id": a.get("GRIB_paramId"), "short_name": a.get("GRIB_shortName") or a.get("GRIB_cfVarName"),
             "standard_name": std if std and std != "unknown" else None,
             "step_type": a.get("GRIB_stepType"), "level_type": a.get("GRIB_typeOfLevel")}
 
@@ -344,7 +352,9 @@ def cds_plan(spec: dict, follow: bool = False) -> dict:
         limits = read_json(limits_path, {}, dict)
         p = CdsPlan(s, desc, table, limit=default_limit(s.dataset, limits))
     except (PlanError, ValueError, KeyError) as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": str(e.args[0] if isinstance(e, KeyError) and e.args else e)}
+    except NETWORK_ERRORS as e:
+        return {"ok": False, "error": f"the Climate Data Store cannot be reached: {e or type(e).__name__}"}
     ck = f"{json.dumps(s.dataset)}|{json.dumps(_without_output(s), sort_keys=True, default=str)}|{s.download.key}"
     with _CDS_CHECKED_LOCK:
         hit = _CDS_CHECKED.get(ck)
@@ -385,8 +395,8 @@ def cds_plan(spec: dict, follow: bool = False) -> dict:
             checked = True
         except AuthError as e:
             note, key_refused = f"the Climate Data Store refused the key: {e}", True
-        except CDSError as e:
-            note = f"costs not checked: {e}"
+        except (CDSError, *NETWORK_ERRORS) as e:
+            note = f"costs not checked: {e or type(e).__name__}"
     alt = None
     if s.area.mode == "points" and desc["tier"] == "grib":
         ts = f"{s.dataset}-timeseries"
@@ -503,9 +513,14 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
         plans = _part_plans(s)
     except (PlanError, ValueError, KeyError) as e:
         return {"ok": False, "error": str(e.args[0] if isinstance(e, KeyError) and e.args else e)}
+    except NETWORK_ERRORS as e:
+        return {"ok": False, "error": f"the data source cannot be reached: {e or type(e).__name__}"}
     why = store.parts_compatible(plans)
     if why:
         return {"ok": False, "error": f"these datasets cannot share one store: {why}"}
+    why, warnings = _extension_check(plans)
+    if why:
+        return {"ok": False, "error": why}
     rec = chunking.recommend(plans[0])
     if follow:
         for p in plans:
@@ -522,7 +537,8 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
     smp0 = smp0 if smp0 and smp0.get("dataset") == p0.ds.url else None
     k = _key(s.download.key)
     n_requests = sum(p.n_requests for p in plans)
-    return {"ok": True, "summary": combined_summary(plans), "rec": list(rec), "layout": o.chunk_layout,
+    summary = combined_summary(plans)
+    return {"ok": True, "summary": {**summary, "warnings": [*summary["warnings"], *warnings]}, "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p0), "est": _merge_est(ests), "shards": _shards(p0),
             "struct": _merge_struct(structs),
             **_copy(plans, _disk(plans, sum(e["zarr"] for e in ests), sum(e["download"] for e in ests))),
@@ -538,6 +554,20 @@ def _combined_plan(spec: dict, connections: int, follow: bool) -> dict:
                        "last": str(p.labels[-1]) if p.n_periods else None} for p in plans]}
 
 
+def _extension_check(plans: list) -> tuple[str | None, list[str]]:
+    """Why the plans of a job cannot extend its store, before it is launched, and warnings (a gap they leave)."""
+    o = plans[0].spec.output
+    if o.target_mode != "extend" or not o.target_store:
+        return None, []
+    path = plans[0].spec.icechunk_path
+    repo = store.open_repo(path) if path.is_dir() else None
+    if repo is None:
+        return f"{path} is not an Icechunk repository", []
+    why = store.check_extension(repo, plans, o.extend_direction)
+    gap = None if why else store.extension_gap(repo, plans[0], o.extend_direction)
+    return why, [gap] if gap else []
+
+
 def plan(spec: dict, connections: int, follow: bool) -> dict:
     """Everything the form shows about a spec: summary, chunk layouts, size estimates, dataset structure."""
     if spec.get("source") == sources.CDS:
@@ -551,6 +581,11 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
         p = _plan(spec)
     except (PlanError, ValueError) as e:
         return {"ok": False, "error": str(e)}
+    except NETWORK_ERRORS as e:
+        return {"ok": False, "error": f"the data source cannot be reached: {e or type(e).__name__}"}
+    why, warnings = _extension_check([p])
+    if why:
+        return {"ok": False, "error": why}
     rec = chunking.recommend(p)
     if follow:
         p.spec.output.chunk_layout = rec[0]
@@ -560,27 +595,28 @@ def plan(spec: dict, connections: int, follow: bool) -> dict:
     est = sample.estimate(p, smp, connections, chunking.compression_ratio(p))
     o = p.spec.output
     shards = _shards(p)
-    k = _key((spec.get("download") or {}).get("key"))
-    return {"ok": True, "summary": p.summary(), "rec": list(rec), "layout": o.chunk_layout,
+    k = None if p.ds.arco else _key((spec.get("download") or {}).get("key"))
+    summary = p.summary()
+    return {"ok": True, "summary": {**summary, "warnings": [*summary["warnings"], *warnings]}, "rec": list(rec), "layout": o.chunk_layout,
             "rows": chunking.analyze(p), "est": est, "shards": shards,
             "struct": structure.describe(p, chunking.compression_ratio(p), est.get("ratios")),
             **_copy(p, _disk(p, est["zarr"], est["download"])),
             "paths": _paths(p.spec.stores()[0]),
             "n_requests": p.n_requests, "sample": smp,
-            "sample_n": min(sample.DEFAULT_REQUESTS, p.n_requests),
+            "sample_n": sample.default_requests(p),
             "sample_requests": sample.DEFAULT_REQUESTS,
             "key": _key_row(k) if k else None}
 
 
-def sample_run(spec: dict, key: str, n: int, emit=None) -> dict:
+def sample_run(spec: dict, key: str | None, n: int, emit=None) -> dict:
     """Download ``n`` of the job's own chunks. A combined job shares them out over its datasets, each sampled
     with its own plan (each dataset keeps its own sample)."""
     s = JobSpec.from_dict(spec)
     if s.parts:
         _combined(s)  # in place; a single remaining part makes it a plain job
     plans = _part_plans(s) if s.parts else [_plan(s.to_dict())]
-    k = keys.get_key(key)
-    counter = RequestCounter(k.fingerprint)
+    k = keys.get_key(key, s.source)
+    counter = keys.counter(k)
     shares = [n // len(plans) + (i < n % len(plans)) for i in range(len(plans))]
     done = 0
     for p, m in zip(plans, shares):
@@ -615,11 +651,10 @@ def job_start(spec: dict) -> dict:
             if why:
                 raise ValueError(f"these datasets cannot share one store: {why}")
     name = s.output.name
-    if (not name.strip() or name != name.strip() or name in (".", "..") or "/" in name or "\\" in name
-            or "\0" in name):
-        raise ValueError("the output name must be a plain file name (no slashes, not empty)")
-    if not s.output.directory.strip():
-        raise ValueError("choose an output directory")
+    s.output.check()
+    out = Path(s.output.directory).expanduser()
+    if (file := next((p for p in (out, *out.parents) if p.exists() and not p.is_dir()), None)) is not None:
+        raise ValueError(f"{s.output.directory} cannot be the output directory: {file} is a file")
     for path in filter(None, (s.output.directory, s.output.target_store, s.download.spool_dir)):
         gone = netstore.not_connected(path)
         if gone:
@@ -702,7 +737,7 @@ def _resume_key(spec: dict, key: str | None) -> keys.ApiKey:
 
 def _set_job_key(d: Path, k: keys.ApiKey) -> None:
     """Record the key (by name; never the secret) the next run uses, and who resumed with it."""
-    runner.record_key(d, k.name)
+    runner.record_key(d, k.name or None)
 
 
 def job_resume(jid: str, key: str | None = None) -> dict:

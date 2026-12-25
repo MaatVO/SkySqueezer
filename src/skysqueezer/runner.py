@@ -42,15 +42,24 @@ def file_lock(path: Path):
         os.close(fd)
 
 
+LOCK_WAIT = 1.0  # s
+
+
 def hold_run_lock(job_dir: Path) -> int | None:
-    """Taken by the worker for its whole life: a second worker of the same job cannot start. None if held."""
+    """Taken by the worker for its whole life: a second worker of the same job cannot start. None if held.
+    Asking for a job's status holds the lock for an instant too (``run_lock_held``): only a lock that stays held is
+    another worker's."""
     fd = os.open(Path(job_dir) / "run.lock", os.O_RDWR | os.O_CREAT, 0o666)
-    try:
-        oscompat.lock(fd, blocking=False)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    return fd
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            oscompat.lock(fd, blocking=False)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() > end:
+                os.close(fd)
+                return None
+            time.sleep(0.01)
 
 
 def run_lock_held(job_dir: Path) -> bool:
@@ -59,7 +68,7 @@ def run_lock_held(job_dir: Path) -> bool:
         return False
     fd = os.open(p, os.O_RDWR)
     try:
-        oscompat.lock(fd, blocking=False)
+        oscompat.lock(fd, blocking=False, shared=True)
         oscompat.unlock(fd)
         return False
     except BlockingIOError:
@@ -182,6 +191,9 @@ def status(job_dir: Path) -> dict:
     meta = read_json(job_dir / "job.json", {}, dict)
     st = read_json(job_dir / "state.json", {}, dict)
     s = dict(st)
+    s.setdefault("status", "interrupted")  # state.json lost or damaged: the job can be resumed
+    if not isinstance(s.get("units_done"), list):
+        s["units_done"] = []
     s["id"] = job_dir.name
     s["dir"] = str(job_dir)
     s["created"] = meta.get("created")
@@ -232,6 +244,13 @@ def launch(job_dir: Path) -> int:
         return _launch(job_dir)
 
 
+def clear_action(job_dir: Path) -> None:
+    """Forget the last pause or cancel, which would stop the job again as soon as it resumes."""
+    ctl = read_json(Path(job_dir) / "control.json", {}, dict)
+    if ctl.pop("action", None) is not None:
+        write_json_atomic(Path(job_dir) / "control.json", ctl)
+
+
 def _launch(job_dir: Path) -> int:
     st = status(job_dir)
     if st.get("status") == "unreadable":
@@ -240,9 +259,7 @@ def _launch(job_dir: Path) -> int:
         raise RuntimeError(f"job {job_dir.name} is already running (pid {st['pid']})")
     if st.get("status") == "completed":
         raise RuntimeError(f"job {job_dir.name} is already completed")
-    ctl = read_json(job_dir / "control.json", {}, dict)
-    ctl.pop("action", None)
-    write_json_atomic(job_dir / "control.json", ctl)
+    clear_action(job_dir)
     out = open_nofollow(job_dir / "worker.out")
     env = dict(os.environ)
     env.update(cpulimit.pool_env(cpulimit.wanted(job_dir)))
@@ -305,7 +322,7 @@ def _run_with_storage(make) -> str:
             return status
 
 
-def record_key(job_dir: Path, name: str, why: str | None = None) -> None:
+def record_key(job_dir: Path, name: str | None, why: str | None = None) -> None:
     """Record in job.json the key (by name; never the secret) the job runs with from now on, who chose it and when.
     ``why``: set when the worker switched by itself (``download.rotate_keys``)."""
     meta = read_json(Path(job_dir) / "job.json", None, dict)
@@ -415,7 +432,29 @@ def delete(job_dir: Path, outputs: bool = False) -> None:
     spec = JobSpec.from_dict(st["spec"]) if st.get("spec") else None
     if spec:  # temporary chunks live outside the job folder
         spec.remove_spool(job_dir.name, job_dir)
-    if outputs and spec:
+    if spec and spec.source == "cds" and st.get("status") != "completed":
+        from .sources.cds.engine import dismiss_waiting
+
+        try:  # requests of a paused job are still in the CDS queue
+            dismiss_waiting(job_dir)
+        except Exception:  # noqa: BLE001 - no network or key: the job must be deletable all the same
+            pass
+    extends = bool(spec) and spec.output.target_mode == "extend"
+    if extends:  # the store is another job's: only what this one left half done is taken back
+        from . import applog, store
+
+        try:  # an unreachable store is put right by the next job that extends it (``store.undo_abandoned``)
+            repo = store.open_repo(spec.icechunk_path) if spec.icechunk_path.is_dir() else None
+            if repo is not None and owned_store(spec.icechunk_path, job_dir.name, job_dir):
+                store.undo_extension(repo, job_dir.name)
+        except Exception as e:  # noqa: BLE001 - a damaged store: the job must be deletable all the same
+            applog.log.warning(f"could not take back the extension of {spec.icechunk_path}: {e}")
+    elif spec:
+        from . import store
+
+        for s in spec.stores():  # killed while it was creating them
+            shutil.rmtree(store.creating(s.icechunk_path, job_dir.name), ignore_errors=True)
+    if outputs and spec and not extends:
         for p in (p for s in spec.stores() for p in (s.icechunk_path, s.zarr_path)):
             if p.exists() and owned_store(p, job_dir.name, job_dir):
                 shutil.rmtree(p)

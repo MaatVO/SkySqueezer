@@ -1,7 +1,7 @@
 [project]
 name = "skysqueezer"
 version = "1.0.0"
-description = "SkySqueezer: download weather and climate dataset subsets from Earth Data Hub and the Copernicus Climate Data Store to Icechunk/Zarr, with a web UI and detached jobs"
+description = "SkySqueezer: download weather and climate dataset subsets from Earth Data Hub, the Copernicus Climate Data Store and ARCO-ERA5 to Icechunk/Zarr, with a web UI and detached jobs"
 readme = "README.md"
 authors = [
     { name = "Mattia Varagnolo" }

@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 from . import oscompat
 from .paths import data_dir
+from .util import read_json, write_json_atomic
 
 
 def month_key(now: datetime | None = None) -> str:
@@ -27,23 +28,22 @@ def next_reset(now: datetime | None = None) -> datetime:
 
 @contextmanager
 def _locked():
+    """The counts, under a lock and written back whole: a full disk or a kill leaves the previous file, never an empty
+    one (which would forget what the keys have used). The lock is another file, as this one is replaced."""
     path = data_dir() / "usage.json"
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    oscompat.lock(fd)  # before fdopen: on Windows locking moves the file position
-    with os.fdopen(fd, "r+") as f:
+    fd = os.open(path.with_name("usage.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        oscompat.lock(fd)
         try:
-            raw = f.read()
-            data = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        yield data
-        f.seek(0)
-        f.truncate()
-        json.dump(data, f, indent=1)
-        f.flush()
-        oscompat.unlock(fd)
+            data = read_json(path, {}, dict)
+            before = json.dumps(data)
+            yield data
+            if json.dumps(data) != before:
+                write_json_atomic(path, data, mode=0o600)
+        finally:
+            oscompat.unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def _entry(data: dict, fp: str, month: str) -> dict:
@@ -87,6 +87,8 @@ def info(fp: str) -> dict:
 
 def calibrate(fp: str, used_on_portal: int) -> None:
     """Align the local estimate with the number shown on the EDH quota page right now."""
+    if int(used_on_portal) < 0:
+        raise ValueError("the number of requests used cannot be negative")
     month = month_key()
     with _locked() as data:
         e = _entry(data, fp, month)

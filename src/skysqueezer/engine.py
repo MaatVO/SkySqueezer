@@ -28,9 +28,9 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-from . import catalog, chunking, keys, netstore, quota, regrid, sources, store
+from . import catalog, chunking, keys, netstore, partial, quota, regrid, sources, store
 from .aggregate import bitround, reduce_periods
-from .http import EDHClient, Fatal, KeyRefused, QuotaReached, QuotaUsedUp, RequestCounter
+from .http import EDHClient, Fatal, KeyRefused, QuotaReached, QuotaUsedUp
 from .job import JobSpec
 from .planner import Plan, Unit, VarPlan, combined_summary, store_plans
 from .util import human_bytes, read_json, write_json_atomic
@@ -205,7 +205,7 @@ class Engine:
                 return "completed"
             src = sources.require_jobs(spec.source)
             self.key = keys.get_key(spec.download.key, src.id)
-            self.counter = RequestCounter(self.key.fingerprint, limit=self._limit(self.key))
+            self.counter = keys.counter(self.key, self._limit(self.key))
             if self._rotating() and not self._usable(self.key):  # out of requests before the run starts
                 nxt = self._next_key()
                 if nxt:
@@ -289,7 +289,7 @@ class Engine:
 
         old = self.key
         self.counter.flush()
-        self.key, self.counter = k, RequestCounter(k.fingerprint, limit=self._limit(k))
+        self.key, self.counter = k, keys.counter(k, self._limit(k))
         if client is not None:  # no await in between: no request goes out with one key's secret and other's count
             client.secret, client.counter = k.secret, self.counter
         self.spec.download.key = k.name
@@ -380,14 +380,23 @@ class Engine:
                 raise Fatal(f"cannot extend: {path} is not an Icechunk repository")
             direction = self.spec.output.extend_direction or "forward"
             self.log.info(f"extending {direction} into Icechunk repository {path}")
+            owner = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs.get("edh_job_id")
+            if self.spec.output.export_zarr and store.foreign_zarr(self.spec.zarr_path, owner):
+                raise Fatal(f"cannot extend: {self.spec.zarr_path} is not the Zarr copy of {path.name}, and it would be "
+                            "replaced; move it away first")
             done = store.extension_done(repo, self.job_id)  # committed with the resize: never extend twice
             if done is None:
                 plans = getattr(self, "plans", None) or self.plan
+                if gone := store.undo_abandoned(repo):
+                    self.log.warning(f"took back the unfinished extension of {gone}, a job that no longer exists")
                 problem = store.check_extension(repo, plans, direction)
                 if problem:
                     raise Fatal(f"cannot extend {path.name}: {problem}")
                 done = store.extend_repo(repo, plans, direction, self.job_id,
-                                         memory_gb=self.spec.download.memory_gb)
+                                         memory_gb=self.spec.download.memory_gb, job_dir=self.dir)
+            for p in getattr(self, "plans", None) or [self.plan]:
+                if why := store.laid_out_differently(repo, p, whole=False):
+                    raise Fatal(why)
             # a store in another layout than the download's: the new period goes to a staging group first
             self.stage_group = store.STAGE if done.get("staged") and not done.get("merged") else None
             self.time_offset = 0 if self.stage_group else done["offset"]
@@ -400,6 +409,11 @@ class Engine:
         self.time_offset = 0
         self.repo, self.copy_repo = (*repos, None)[:2]
 
+    def check_zarr_free(self, spec: JobSpec):
+        """Before anything is downloaded: the export must not have to replace someone else's folder."""
+        if spec.output.export_zarr and store.foreign_zarr(spec.zarr_path, self.job_id):
+            raise Fatal(f"{spec.zarr_path} exists and is not this job's; choose another output name")
+
     def _open_store(self, plan):
         """The repository of one store: created, or the one this job already writes."""
         path = plan.spec.icechunk_path
@@ -407,13 +421,20 @@ class Engine:
         if repo is None:
             if path.exists() and any(path.iterdir()):
                 raise Fatal(f"{path} exists and is not an Icechunk repository; choose another output name")
+            self.check_zarr_free(plan.spec)
             self.log.info(f"creating Icechunk repository {path}")
             repo = store.create_repo(path, plan, self.job_id)
             self.save_state(units_done=[])
         else:
-            g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+            try:
+                g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+            except FileNotFoundError:
+                raise Fatal(f"{path} is an empty repository, left by a job that was killed while creating it: "
+                            "delete that folder, then resume") from None
             if g.attrs.get("edh_job_id") != self.job_id:
                 raise Fatal(f"{path} belongs to another job ({g.attrs.get('edh_job_id')}); choose another output name")
+            if why := store.laid_out_differently(repo, plan):
+                raise Fatal(why)
             self.log.info(f"resuming into {path}")
         return repo
 
@@ -598,6 +619,27 @@ class Engine:
             out.update(files if rel == "." else (f"{rel}/{f}" for f in files))
         return out
 
+    @staticmethod
+    def _check_absent(c, p: Path) -> None:
+        """A chunk the source does not have (all missing values) leaves a ``.miss`` file. Without it the chunk was
+        downloaded and has disappeared since: an error, never missing values."""
+        if not p.with_suffix(p.suffix + ".miss").exists():
+            raise RuntimeError(f"downloaded chunk {p.name} of {c[0]} has disappeared from the temporary folder "
+                               f"{p.parent}: was it cleaned up, or its disk disconnected? Resume the job to download "
+                               "it again")
+
+    def _guard(self, task: asyncio.Task, what: str) -> asyncio.Task:
+        """Stop the job with an error when one of its background tasks dies, instead of waiting for it forever."""
+        def ended(t):
+            err = None if t.cancelled() else t.exception()
+            if err is not None:
+                self.log.error(f"{what} failed: {type(err).__name__}: {err}")
+                self.errors.append(f"{what}: {type(err).__name__}: {err}")
+                self.request_stop("error")
+
+        task.add_done_callback(ended)
+        return task
+
     def load_chunk(self, c, vp: VarPlan) -> np.ndarray:
         p = self.chunk_path(c)
         dec = vp.var.decoder()
@@ -609,10 +651,33 @@ class Engine:
                 raise RuntimeError(f"downloaded chunk {p.name} of {c[0]} is corrupt ({e}); it was discarded, "
                                    f"resume the job to download it again") from e
         else:
+            self._check_absent(c, p)
             a = dec.empty()
         if vp.var.kind == "level":
             a = a.reshape(a.shape[0], a.shape[2], a.shape[3])
         return a
+
+    def load_rows(self, c, vp: VarPlan, li: int | None, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Chunk ``c``, one level: (values, where ``rows`` of the chunk are in them). ARCO-ERA5 chunks hold far more
+        than that, maybe downloaded in part: only the blocks with these rows are read and decoded."""
+        if not self.plan.ds.arco or vp.tc != 1 or not (dec := vp.var.decoder()).sliceable:
+            return self.load_chunk(c, vp), rows
+        uniq, at = np.unique(rows, return_inverse=True)
+        shape, p = (1, len(uniq), vp.cx), self.chunk_path(c)
+        if not p.exists():
+            self._check_absent(c, p)
+            return np.full(shape, dec.fill, dtype=dec.dtype), at
+        runs = np.split(uniq, np.where(np.diff(uniq) > 1)[0] + 1)
+        try:
+            with open(p, "rb") as f:
+                raw = partial.take(f, [vp.byte_range(li, int(r[0]), int(r[-1]) + 1, dec.dtype.itemsize) for r in runs])
+            return np.frombuffer(raw, dtype=dec.dtype).reshape(shape), at
+        except OSError:
+            raise
+        except Exception as e:  # noqa: BLE001 - as in load_chunk
+            p.unlink(missing_ok=True)
+            raise RuntimeError(f"downloaded chunk {p.name} of {c[0]} is corrupt ({e}); it was discarded, "
+                               f"resume the job to download it again") from e
 
     def _adopt_sampled(self, todo, listing: set[str]) -> int:
         """Move chunks the sample already downloaded (recently) into the spool: no request is spent twice.
@@ -640,8 +705,7 @@ class Engine:
             for c in plan.unit_needs[u.index]:
                 if self.chunk_present(c, listing):
                     continue
-                vp = plan.vars[c[1]]
-                name = raw_name(vp.chunk_url(plan.ds.url, c[2], c[3], c[4], c[5]))  # no disk access per chunk
+                name = raw_name(plan.chunk_name(c))  # no disk access per chunk
                 for q, miss in ((raw_dir / name, False), (raw_dir / (name + ".miss"), True)):
                     if q.name not in fresh:
                         continue
@@ -694,7 +758,8 @@ class Engine:
         n_needed = len(need)
         self.log.info(f"{len(todo)} units to do, {n_needed} chunks to download "
                       f"({plan.n_requests - n_needed} already downloaded)")
-        processed = {"n": len(done), "current": None}
+        done_before = len(done)
+        processed = {"n": done_before, "current": None}
         stop_async = asyncio.Event()
         quota_ok = asyncio.Event()
         quota_ok.set()
@@ -759,11 +824,9 @@ class Engine:
                 if self.stop_event.is_set():
                     continue
                 await quota_ok.wait()
-                vp = plan.vars[c[1]]
-                url = vp.chunk_url(plan.ds.url, c[2], c[3], c[4], c[5])
                 try:
                     async with limiter:
-                        data = await client.get(url)
+                        data = await plan.fetch(client, c)
                 except QuotaReached as e:
                     if not await rotate(e.fp):
                         quota_ok.clear()
@@ -773,7 +836,7 @@ class Engine:
                     if not await rotate(keys.fingerprint(e.secret), e):
                         if quota_ok.is_set():
                             self.log.warning(str(e))
-                        server_out["url"] = url
+                        server_out["url"] = plan.chunk_name(c).partition("#")[0]
                         quota_ok.clear()
                     await work_q.put(c)
                     continue
@@ -837,17 +900,22 @@ class Engine:
         # ---------- producer with backpressure
         async def producer():
             max_ahead = 2
-            free_path = spool if spool.exists() else spool.parent
-            for u in todo:
+            for n, u in enumerate(todo):
                 while not self.stop_event.is_set():
+                    # everything before this unit is finished: the processor waits for it, so the spool cannot shrink
+                    # (what is left in it is needed by this unit or later ones) and waiting would never end
+                    alone = processed["n"] - done_before >= n
                     ahead = u.index - (processed["current"] if processed["current"] is not None else todo[0].index)
                     spool_b = self._spool_bytes
-                    free_gb = shutil.disk_usage(free_path).free / 1e9
+                    if not spool.is_dir():
+                        raise RuntimeError(f"the temporary folder {spool} has disappeared: was it cleaned up, or its "
+                                           "disk disconnected? Resume the job to download what is missing again")
+                    free_gb = shutil.disk_usage(spool).free / 1e9
                     out_free = shutil.disk_usage(spec.output_dir).free / 1e9
-                    if ahead <= max_ahead and spool_b < spec.download.max_spool_gb * 1e9 \
+                    if ahead <= max_ahead and (alone or spool_b < spec.download.max_spool_gb * 1e9) \
                             and free_gb > spec.download.min_free_gb and out_free > spec.download.min_free_gb:
                         break
-                    if (free_gb <= spec.download.min_free_gb or out_free <= spec.download.min_free_gb) and ahead == 0:
+                    if (free_gb <= spec.download.min_free_gb or out_free <= spec.download.min_free_gb) and alone:
                         self.errors.append(f"less than {spec.download.min_free_gb} GB free on disk")
                         self.request_stop("error")
                         break
@@ -945,10 +1013,10 @@ class Engine:
         client = EDHClient(self.key.secret, counter=self.counter, connections=MAX_CONNECTIONS)
         client.on_retry = self.log.warning
         async with client:
-            workers = [asyncio.create_task(worker(client)) for _ in range(MAX_CONNECTIONS)]
-            mon = asyncio.create_task(monitor())
-            ws = asyncio.create_task(watch_stop())
-            prod = asyncio.create_task(producer())
+            workers = [self._guard(asyncio.create_task(worker(client)), "download") for _ in range(MAX_CONNECTIONS)]
+            mon = self._guard(asyncio.create_task(monitor()), "progress")
+            ws = self._guard(asyncio.create_task(watch_stop()), "job control")
+            prod = self._guard(asyncio.create_task(producer()), "download queue")
             await stop_async.wait()  # processor finished (all done, stop or error)
             prod.cancel()
             while not work_q.empty():
@@ -1061,7 +1129,7 @@ class Engine:
         static = vp.var.kind == "static"
         arr = np.full((n,) if static else (u.span, n), np.nan, dtype=np.float32)
         ti, tj = plan.point_i // vp.cy, plan.point_j // vp.cx
-        n_idx = plan.vars.index(vp)
+        n_idx, lc = plan.vars.index(vp), None if li is None else li // vp.lc
         for ty, tx in vp.tiles:
             sel = np.where((ti == ty) & (tj == tx))[0]
             rl, cl = plan.point_i[sel] - ty * vp.cy, plan.point_j[sel] - tx * vp.cx
@@ -1069,15 +1137,15 @@ class Engine:
                 arr[sel] = self.load_chunk((vp.var.name, n_idx, None, None, ty, tx), vp)[rl, cl]
                 continue
             for t, c0, c1, o0, o1 in self._time_chunks(u, vp):
-                ch = self.load_chunk((vp.var.name, n_idx, t, li, ty, tx), vp)
-                arr[o0:o1, sel] = ch[c0:c1][:, rl, cl]
+                ch, r = self.load_rows((vp.var.name, n_idx, t, lc, ty, tx), vp, li, rl)
+                arr[o0:o1, sel] = ch[c0:c1][:, r, cl]
         return arr
 
     def _group_pos(self, vp: VarPlan, grp) -> tuple[np.ndarray, np.ndarray]:
         """Which of the rows and columns read are in a group of tiles."""
         rows_t = sorted({ty for ty, _ in grp})
         cols_t = sorted({tx for _, tx in grp})
-        return (np.where(np.isin(self.plan.lat_idx // vp.cy, rows_t))[0],
+        return (np.where(np.isin(vp.group_rows(self.plan.lat_idx), rows_t))[0],
                 np.where(np.isin(self.plan.lon_idx // vp.cx, cols_t))[0])
 
     def _compute_group(self, u: Unit, vp: VarPlan, li, grp, starts):
@@ -1089,20 +1157,22 @@ class Engine:
         shape = (len(rpos), len(cpos)) if static else (u.span, len(rpos), len(cpos))
         arr = np.full(shape, np.nan, dtype=np.float32)
         src_r, src_c = plan.lat_idx[rpos], plan.lon_idx[cpos]
-        n_idx = plan.vars.index(vp)
+        n_idx, lc = plan.vars.index(vp), None if li is None else li // vp.lc
         for ty, tx in grp:
-            rsub = np.where(src_r // vp.cy == ty)[0]
+            rsub = np.where(vp.group_rows(src_r) == ty)[0]
             csub = np.where(src_c // vp.cx == tx)[0]
             if not len(rsub) or not len(csub):
                 continue
+            if vp.band is not None:
+                ty = 0  # a band of the one tile
             rl, cl = src_r[rsub] - ty * vp.cy, src_c[csub] - tx * vp.cx
             if static:
                 ch = self.load_chunk((vp.var.name, n_idx, None, None, ty, tx), vp)
                 arr[np.ix_(rsub, csub)] = ch[np.ix_(rl, cl)]
                 continue
             for t, c0, c1, o0, o1 in self._time_chunks(u, vp):
-                ch = self.load_chunk((vp.var.name, n_idx, t, li, ty, tx), vp)
-                arr[o0:o1, rsub[:, None], csub[None, :]] = ch[c0:c1][:, rl[:, None], cl[None, :]]
+                ch, r = self.load_rows((vp.var.name, n_idx, t, lc, ty, tx), vp, li, rl)
+                arr[o0:o1, rsub[:, None], csub[None, :]] = ch[c0:c1][:, r[:, None], cl[None, :]]
         part = None
         if plan.regrid is not None:
             part = plan.regrid.part(arr, src_r, src_c, regrid.averages(vp.var.name, vp.var.attrs))

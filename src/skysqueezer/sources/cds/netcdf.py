@@ -119,7 +119,10 @@ def unpack(path: Path, dest: Path) -> list[Path]:
         shutil.rmtree(tmp, ignore_errors=True)
         shutil.rmtree(dest, ignore_errors=True)
         tmp.mkdir(parents=True)
-        _extract(path, tmp)
+        try:
+            _extract(path, tmp)
+        except (zipfile.BadZipFile, tarfile.TarError, EOFError) as e:
+            raise RuntimeError(f"the result {path.name} is a damaged archive ({e}): delete the job and start it again") from e
         (tmp / ".complete").touch()
         os.replace(tmp, dest)
     return sorted(p for p in dest.rglob("*") if p.is_file() and p.name != ".complete" and kind_of(p) == "netcdf")
@@ -339,6 +342,10 @@ def scan(files: list[Path], progress=None) -> Scan:
         if dup:
             raise NotGridded(f"the files hold {seen[dup[0]]} values of {var} for {dup[0]} (several products, "
                              "members or versions): one store holds one value per variable and time")
+        units = {str(f.attrs.get("units")).strip() for f in fl if f.attrs.get("units")}
+        if len(units) > 1:
+            raise NotGridded(f"the files give {var} in different units ({', '.join(sorted(units))}): one store holds "
+                             "one unit per variable")
     times = pd.DatetimeIndex(sorted({t for fl in by_var.values() for f in fl for t in f.times}))
     notes = []
     odd = calendars - REAL_CALENDARS

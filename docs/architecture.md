@@ -49,6 +49,7 @@ session and a restarted app. The UI and the worker share only files: the worker 
 | Sources | `sources/__init__.py` | The registry: what each source can browse and download |
 | Earth Data Hub | `catalog.py`, `planner.py`, `engine.py`, `http.py`, `codecs.py`, `sample.py`, `quota.py` | STAC catalogue, chunk plan, async engine, authenticated HTTP, Zarr chunk decoding, sampling, request accounting |
 | Climate Data Store | `sources/cds/catalog.py`, `planner.py`, `client.py`, `engine.py`, `output.py`, `grib.py`, `netcdf.py` | Forms and constraints, request packing, retrieve API client, ledger and queue, output layout, GRIB and NetCDF reading |
+| ARCO-ERA5 | `sources/arco.py`, `sources/arco_params.py`, `partial.py` | Datasets, Zarr v2 metadata, parts of large chunks; the rest is shared with Earth Data Hub |
 | Output | `aggregate.py`, `chunking.py`, `store.py` | Time statistics and bit-rounding, chunk layouts, Icechunk and Zarr |
 | Remote | `remote.py`, `sshconfig.py`, `bundle.py`, `launcher.py` | SSH sessions, `~/.ssh/config`, the agent zip, the launcher scripts |
 | Keys | `keys.py` | API keys of every source |
@@ -74,7 +75,7 @@ same rule ([remote.py](../src/skysqueezer/remote.py)).
 ## Adding a source
 
 A source is registered in [sources/__init__.py](../src/skysqueezer/sources/__init__.py) with what the rest of
-the app needs to know: its id and names, where to get a key, whether it has a monthly quota, what checking a
+the app needs to know: its id and names, where to get a key (or that none is needed), whether it has a monthly quota, what checking a
 key costs, and whether it can run jobs. Jobs, keys and UI state
 carry the source id. A new source needs:
 

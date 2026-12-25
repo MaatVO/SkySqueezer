@@ -27,11 +27,13 @@ from ..runner import ACTIVE
 from ..quota import next_reset
 from ..job import (COMPRESSORS, FREQS, STATS, AreaSpec, CdsSpec, DownloadSpec, JobSpec, OutputSpec, PartSpec, Point,
                    RegridSpec, TimeSpec)
-from ..util import human_bytes, human_duration
+from ..util import human_bytes, human_duration, level_number
+from .. import sources as data_sources
 from . import logo, regrid_help, structure, summary_help, tour
 from .auth import TokenMiddleware
 from .fold import Fold
-from .steps import REQUIRED as STEP_REQUIRED, STATUS as STEP_STATUS, TITLES as STEP_TITLES, step_states
+from .steps import (REQUIRED as STEP_REQUIRED, SOURCES as SOURCE_NAMES, STATUS as STEP_STATUS, TITLES as STEP_TITLES,
+                    step_states)
 from .theme import PINK, apply_theme
 
 STRUCT_KEYS = ("id", "status", "alive", "error", "outputs", "outputs_exist", "spec", "created_by", "run_by", "mine",
@@ -96,7 +98,7 @@ def time_ago(iso: str | None) -> str | None:
     return f"{int(seconds // 60)}m" if seconds < 3600 else human_duration(seconds)
 
 
-def job_error_text(error: str) -> str:
+def job_error_text(error: str, service: str = "Earth Data Hub", needs_key: bool = True) -> str:
     """The problem and the way out for failures we can name; anything else is shown as it is, never guessed at.
     The raw text is always in the job's log."""
     low = error.lower()
@@ -108,17 +110,20 @@ def job_error_text(error: str) -> str:
         where = f" at {Path(m[1] or m[2]).parent}" if m else ""
         return f"Not enough free disk space{where}. Free some space, then Resume."
     if "api key rejected" in low:
-        return "Earth Data Hub rejected the API key. Check the key in the Keys tab, then Resume."
+        return f"{service} rejected the API key. Check the key in the Keys tab, then Resume."
+    if not needs_key and ("http 403" in low or "http 401" in low):
+        return (f"{service} refused access, though its data is public. A firewall or proxy on this network may block "
+                f"it. Check that, then Resume.")
     if "http 403" in low:
-        return ("Earth Data Hub refused access several times in a row (HTTP 403). It can be temporary: Resume later. "
+        return (f"{service} refused access several times in a row (HTTP 403). It can be temporary: Resume later. "
                 "If it comes back, check that your account may use this dataset.")
     if "http 429" in low:
-        return ("Earth Data Hub says this month's requests are used up. Check its quota page; Resume after the monthly "
+        return (f"{service} says this month's requests are used up. Check its quota page; Resume after the monthly "
                 "reset.")
     if "http 404" in low:
-        return "Earth Data Hub could not find part of this dataset (HTTP 404). The Log shows the address."
+        return f"{service} could not find part of this dataset (HTTP 404). The Log shows the address."
     if "giving up on" in low:
-        return "Could not reach Earth Data Hub after repeated attempts. Check the network connection, then Resume."
+        return f"Could not reach {service} after repeated attempts. Check the network connection, then Resume."
     if "permission denied" in low or "errno 13" in low:
         return "No permission to write to the output or temporary folder. Fix its permissions, then Resume."
     return re.sub(r"^Fatal:\s*", "", error)
@@ -126,6 +131,17 @@ def job_error_text(error: str) -> str:
 
 def is_cds(s: dict) -> bool:
     return (s.get("spec") or {}).get("source") == "cds"
+
+
+def source_of(s: dict) -> str:
+    """The data source of a job (from its status)."""
+    return (s.get("spec") or {}).get("source") or "edh"
+
+
+def needs_key(source: str) -> bool:
+    """Whether a data source asks for an API key (one this version does not know: yes)."""
+    src = data_sources.SOURCES.get(source)
+    return src is None or src.needs_key
 
 
 def job_note(s: dict, done: int, total: int) -> str:
@@ -155,7 +171,8 @@ def job_note(s: dict, done: int, total: int) -> str:
         when = f" Last activity {s['_ago']} ago." if s.get("_ago") else ""
         return f"Stopped unexpectedly.{when} {committed} {resume}"
     if st == "failed":
-        text = job_error_text(s.get("error") or "The job stopped because of an error. The Log has the details.")
+        text = job_error_text(s.get("error") or "The job stopped because of an error. The Log has the details.",
+                              SOURCE_NAMES.get(source_of(s), "The source"), needs_key(source_of(s)))
         return f"{text} {committed}" + ("" if "Resume" in text else f" {resume}")
     if st in ("paused", "cancelled"):
         return f"{committed} {resume}"
@@ -393,8 +410,35 @@ def parse_points(text: str) -> list[Point]:
             parts = [f"p{n}"] + parts
         if len(parts) != 3:
             raise ValueError(f"line {n}: expected 'name, lat, lon'")
-        pts.append(Point(parts[0], float(parts[1]), float(parts[2])))
+        try:
+            lat, lon = float(parts[1]), float(parts[2])
+        except ValueError:
+            raise ValueError(f"line {n}: latitude and longitude must be numbers") from None
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            raise ValueError(f"line {n}: latitude and longitude must be numbers")
+        pts.append(Point(parts[0], lat, lon))
     return pts
+
+
+def continue_from(store_: dict, f: dict) -> dict:
+    """The form's period moved to follow (forward) or precede (backward) a store: the edge that touches it is set,
+    the other one only when it would be on the wrong side."""
+    if f.get("extend_direction") == "backward":
+        t = datetime.fromisoformat(store_["prev_end"])
+        out = {"end": f"{t:%Y-%m-%d}", "end_hour": t.hour}
+        return out if str(f["start"]) <= out["end"] else {**out, "start": out["end"], "start_hour": 0}
+    t = datetime.fromisoformat(store_["next_start"])
+    out = {"start": f"{t:%Y-%m-%d}", "start_hour": t.hour}
+    return out if str(f["end"]) >= out["start"] else {**out, "end": out["start"], "end_hour": 23}
+
+
+def box_edge(f: dict, side: str) -> float:
+    """One edge of the box. An emptied field is not 0: it would ask for another area than the one meant."""
+    if f[side] in (None, ""):
+        if f["mode"] == "bbox":
+            raise ValueError(f"enter the {side} edge of the box")
+        return 0.0
+    return float(f[side])
 
 
 def parse_attrs(text: str) -> dict:
@@ -643,6 +687,12 @@ HELP_DOWNLOAD_EDH = ("Compressed bytes fetched from Earth Data Hub. Usually more
                      "range shown.")
 HELP_REQUESTS_EDH = ("Requests to Earth Data Hub, one per source chunk. They count against the key's monthly quota; "
                      "the ring is the share of what is left this month.")
+HELP_DOWNLOAD_ARCO = ("Compressed bytes fetched from Google Cloud. ARCO-ERA5 keeps one file per variable and hour, with the "
+                      "whole globe on every level in it. The app reads only the parts that hold your levels and "
+                      "latitudes, yet a small area still costs much more than its size on disk. 'measured ±x%' after "
+                      "Measure on a sample: the parts it fetched stand for the rest.")
+HELP_REQUESTS_ARCO = ("One per variable and hour, and for model levels per group of 18 levels. There is no quota: this "
+                      "says how long the download is, not what it costs.")
 HELP_STEPS = ("Values along the output's time axis: hours as stored, or days, months… when aggregated. Commits: the "
               "pieces of work saved one at a time; a stopped job resumes after the last commit.")
 HELP_ETA = ("Download time at the speed measured with the chosen connections. Needs Measure on a sample (uses a "
@@ -749,9 +799,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
            "plan_cache": OrderedDict(),  # (spec, connections, follow) -> (time, plan): see cached_plan
            "thumbs": {}, "thumbs_asked": set(),  # thumbs: collection -> dataset id -> image URL
            # per source: the collection and dataset last chosen, and the key
-           "sel": {"edh": ("era5", "era5-single-levels-atmosphere"), "cds": ("Reanalysis", "reanalysis-era5-single-levels")},
+           "sel": {"edh": ("era5", "era5-single-levels-atmosphere"), "cds": ("Reanalysis", "reanalysis-era5-single-levels"),
+                   "arco": ("arco-era5", "arco-era5-single-and-pressure-levels")},
            "keysel": {}, "cds_desc": None, "cds_thumbs": {},
            "src_gen": 0, "items_tok": 0, "opts_seq": 0}  # tokens: drop answers that a newer request has overtaken
+
+    def have_key() -> bool:
+        """Whether the chosen source can be used: it has a key, or needs none."""
+        return bool(f.get("key")) or not needs_key(f["source"])
 
     def can_regrid() -> bool:
         return f["mode"] != "points" and rectangular(ctx.get("proj")) and not ctx.get("files_only")
@@ -762,7 +817,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
             ui.html(logo.img(), sanitize=False)
             with ui.column().classes("gap-0"):
                 ui.label("SkySqueezer").classes("edh-brand").props("role=heading aria-level=1")
-                ui.label(f"Earth Data Hub and Climate Data Store → Icechunk / Zarr · v{display_version(__version__)}").classes("edh-muted text-caption max-sm:hidden")
+                ui.label(f"Earth Data Hub, Climate Data Store and ARCO-ERA5 → Icechunk / Zarr · v{display_version(__version__)}").classes("edh-muted text-caption max-sm:hidden")
         with ui.tabs().props("no-caps dense indicator-color=transparent active-class=edh-tab-active"
                              ).classes("edh-tabs edh-tour-tabs") as tabs:
             t_new = ui.tab("New job", icon="add_circle_outline").classes("edh-tour-tab-new")
@@ -775,9 +830,9 @@ def build_page(be, local: bool = False, embedded: bool = False):
             with ui.column().classes("gap-1 items-end min-w-0 max-sm:grow edh-tour-quota"):
                 with ui.row().classes("items-center gap-1 no-wrap"):
                     quota_label = ui.label().classes("text-caption").props("role=status")
-                    quota_label.on("click", lambda: tabs.set_value(t_keys) if not f.get("key") else None)
+                    quota_label.on("click", lambda: tabs.set_value(t_keys) if not have_key() else None)
                     with ui.link(target=QUOTA_URL, new_tab=True).classes("edh-quota-link").props(
-                            'aria-label="Open the Earth Data Hub quota page"'):
+                            'aria-label="Open the Earth Data Hub quota page"') as quota_link:
                         ui.icon("open_in_new", size="14px")
                         ui.tooltip("Earth Data Hub does not report usage; this counts requests from this app. "
                                    "Your real usage is on the Earth Data Hub quota page: the app only counts its "
@@ -814,7 +869,15 @@ def build_page(be, local: bool = False, embedded: bool = False):
         await refresh_quota()
 
     async def refresh_quota():
-        cds = f["source"] == "cds"
+        cds, keyed = f["source"] == "cds", needs_key(f["source"])
+        key_select.set_visibility(keyed)
+        quota_link.set_visibility(keyed and not cds)
+        if not keyed:
+            quota_bar.set_visibility(False)
+            if missing_key_banner:
+                missing_key_banner.set_visibility(False)
+            quota_label.text = f"{SOURCE_NAMES[f['source']]} · public data: no key, no quota"
+            return
         try:
             k = await be.call("key_status", name=f["key"], **({"provider": "cds"} if cds else {}))
         except BackendError:
@@ -888,7 +951,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         info = ctx.get("info") or {}
         states = step_states(f, step_defaults, title=ds_title.text or None,
                              loaded=bool(ctx.get("ds")) and info.get("id") == f["dataset"],
-                             failed=ds_err.visible, has_key=bool(f.get("key")),
+                             failed=ds_err.visible, has_key=have_key(),
                              titles={x: (i or {}).get("title") for x, i in ctx["xinfo"].items()})
         for n, (state, line) in states.items():
             fo = step_folds[n]
@@ -934,7 +997,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                         # ---------- dataset
                         with step(1, mark="dataset"):
                             src_toggle = IconToggle({"edh": ("Earth Data Hub", "hub"),
-                                                     "cds": ("Climate Data Store", "cloud_queue")}, value="edh").props(
+                                                     "cds": ("Climate Data Store", "cloud_queue"),
+                                                     "arco": ("ARCO-ERA5", "public")}, value="edh").props(
                                 "unelevated toggle-color=primary no-caps").classes("edh-toggle edh-tour-source")
                             with ui.row().classes("w-full items-center gap-3 no-wrap max-sm:flex-wrap"):
                                 coll_select = ui.select({"era5": "ERA5"}, value="era5", label="Collection").classes("w-48")
@@ -990,9 +1054,9 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                 <div class="text-body2">{{ props.row.dataset }}</div>
                                 <div class="edh-mono text-caption edh-muted">{{ props.row.ds_id }}</div>
                               </q-td>""")
-                            with ui.row().classes("items-center gap-2") as level_row:
+                            with ui.row().classes("w-full items-center gap-2") as level_row:
                                 level_select = ui.select([], multiple=True, label="Pressure levels (hPa)").props(
-                                    "use-chips dense outlined").classes("min-w-[28rem]")
+                                    "use-chips dense outlined").classes("w-[28rem] max-w-full")
                                 ui.button("All", on_click=lambda: level_select.set_value(list(level_select.options))).props("flat dense")
                                 ui.button("None", on_click=lambda: level_select.set_value([])).props("flat dense")
                             level_row.set_visibility(False)
@@ -1029,16 +1093,16 @@ def build_page(be, local: bool = False, embedded: bool = False):
                                          "statistics chosen below.")
                                 ui.number("Hours per step", min=1, max=24 * 31, step=1).bind_value(f, "hours").classes(
                                     "w-40").bind_visibility_from(f, "freq", lambda v: v == "hours")
-                                with ui.row().classes("items-center gap-1 no-wrap") as tz_row:
+                                with ui.row().classes("items-center gap-1 no-wrap"):
                                     with_hint(ui.number("UTC offset (h)", min=-12, max=14, step=1).bind_value(
                                         f, "tz_offset").classes("w-36"),
                                         "0 = UTC days, 1 = from 00:00 CET")
-                                tz_row.bind_visibility_from(f, "freq", lambda v: v != "none")
                             with ui.row().classes("items-center gap-1") as stats_head:
                                 ui.label("Statistics per variable").classes("text-body2")
                                 tip("Each statistic is computed over every period and saved as its own array, named "
                                     "variable_statistic (t2m_mean, t2m_max). With one statistic the name is unchanged. "
-                                    "Defaults: sum for accumulated fields such as tp, mean otherwise.")
+                                    "Defaults: sum for accumulated fields such as tp, the first value for directions "
+                                    "and codes (they cannot be averaged), mean otherwise.")
                             stats_head.bind_visibility_from(f, "freq", lambda v: v != "none")
                             stats_box = ui.column().classes("gap-2")
                             time_parts_box = ui.column().classes("w-full gap-3")  # several datasets: one block each
@@ -1142,7 +1206,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                             with ui.row().classes("w-full items-center gap-4"):
                                 ui.label("Extension direction:").classes("text-caption text-weight-medium")
                                 ui.radio({"forward": "Forward (After / Future)", "backward": "Backward (Before / Past)"}).bind_value(
-                                    f, "extend_direction").props("inline")
+                                    f, "extend_direction").on_value_change(lambda: suggest_period()).props("inline")
                             extend_msg = ui.markdown().classes("text-caption edh-muted")
                             extend_alert = ui.card().classes("w-full bg-red-950/40 border border-red-500/50 p-3 rounded text-red-200 text-caption")
                             extend_alert.set_visibility(False)
@@ -1274,7 +1338,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     with ui.row().classes("w-full items-center justify-between gap-2"):
                         ui.label("Summary").classes("edh-title").props("role=heading aria-level=2")
                         ui.button("How the summary works", icon="menu_book", on_click=lambda: summary_help.show(
-                            dialog_host, f["source"], ctx["plan"])).props('flat no-caps padding="xs sm"')
+                            dialog_host, f["source"], ctx["plan"])).props('flat no-caps padding="xs sm"') \
+                            .bind_visibility_from(f, "source", lambda v: v != "arco")
                     summary = ui.column().classes("gap-3 w-full").props("role=status")
                     with ui.row().classes("w-full items-center gap-3 no-wrap") as conn_row:
                         with_tip(ui.number("Connections", min=1, max=64, step=1).bind_value(
@@ -1285,11 +1350,12 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     with ui.row().classes("w-full items-center gap-2 no-wrap edh-tour-sample") as sample_row:
                         sample_btn = ui.button(f"Measure on a sample · {SAMPLE_REQUESTS} requests", icon="science").props(
                             "outline no-caps color=secondary").classes("grow")
-                        tip(f"Uses quota: downloads {SAMPLE_REQUESTS} chunks of this selection ({SAMPLE_REQUESTS} requests) to "
+                        tip(f"Downloads up to {SAMPLE_REQUESTS} chunks of this selection (on Earth Data Hub that many "
+                            "requests of your quota) to "
                             "measure the real download size, your line speed and the Zarr size with your encoding. "
                             "Then suggests the number of connections.")
                     sample_status = ui.label().classes("edh-muted text-caption")
-                    with ui.expansion("Download settings", icon="tune").classes("edh-expansion w-full edh-tour-settings"):
+                    with ui.expansion("Download settings", icon="tune").classes("edh-expansion w-full shrink-0 edh-tour-settings"):
                         with ui.column().classes("w-full gap-3 p-2"):
                             with_hint(ui.input("Temporary directory", placeholder="output folder / tmp").bind_value(
                                 f, "spool_dir").classes("w-full"),
@@ -1340,6 +1406,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     with ui.column().classes("w-full gap-3 edh-tour-launch"):
                         launch_btn = ui.button("Launch job", icon="rocket_launch").props(
                             "unelevated no-caps size=lg").classes("edh-primary-btn w-full")
+                        launch_btn.disable()  # until there is a plan
                         launch_why = ui.label().classes("edh-muted text-caption").props("role=status")
                         with ui.row().classes("w-full gap-1 no-wrap items-center"):
                             ui.button("Download job.json", icon="file_download", on_click=lambda: save_job_file()).props(
@@ -1387,7 +1454,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
     # ------------------------------------------------------------------ dataset loading
     def src_kw() -> dict:
         """Backend arguments that name the source (none for Earth Data Hub: older servers know only that one)."""
-        return {"source": "cds"} if f["source"] == "cds" else {}
+        return {} if f["source"] == "edh" else {"source": f["source"]}
 
     async def load_collections():
         gen, cds = ctx["src_gen"], f["source"] == "cds"
@@ -1397,7 +1464,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 return
             coll_select.props(f'label="{"Category" if cds else "Collection"}"')
             coll_select.add_slot("option", option_template([c.get("thumbnail") for c in cols]))
-            fallback = "Reanalysis" if cds else "era5"
+            fallback = {"cds": "Reanalysis", "arco": "arco-era5"}.get(f["source"], "era5")
             coll_select.set_options({c["id"]: c["title"] + (f" · {c['count']}" if cds else "") for c in cols},
                                     value=f["collection"] if f["collection"] in {c["id"] for c in cols} else fallback)
         except Exception as e:
@@ -1447,7 +1514,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
 
     def show_dataset_error(e, service="Earth Data Hub"):
         """Say what went wrong in terms of what the user can do, with the raw message under Details."""
-        err = dataset_error(e, f.get("key"), service)
+        err = dataset_error(e, f.get("key"), service, needs_key(f["source"]))
         ds_info.content = ""
         ds_err.clear()
         ds_err.set_visibility(True)
@@ -1477,7 +1544,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if f["source"] == "cds":
             await load_cds_dataset(info, refresh)
             return
-        if not f["key"]:
+        src = f["source"]
+        if not have_key():
             ds_info.content = (
                 "**Earth Data Hub API key required**: configure an API key in the **Keys** tab "
                 "to inspect dataset variables and calculate download plans."
@@ -1489,10 +1557,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 ctx["plan_cache"].clear()
             ds = await be.call("dataset_load", info=info, key=f["key"], refresh=refresh)
         except BackendError as e:
-            if f["dataset"] == info["id"] and f["source"] == "edh":
-                show_dataset_error(e)
+            if f["dataset"] == info["id"] and f["source"] == src:
+                show_dataset_error(e, SOURCE_NAMES[src])
             return
-        if f["dataset"] != info["id"] or f["source"] != "edh":  # another dataset or source was chosen meanwhile
+        if f["dataset"] != info["id"] or f["source"] != src:  # another dataset or source was chosen meanwhile
             return
         ds["vars"] = {v["name"]: v for v in ds["variables"]}
         ctx["ds"], ctx["info"] = ds, info
@@ -1506,7 +1574,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                      f"{s['variables']} variables", info.get("size", "?")]
             if s["levels"]:
                 parts.append(f"{len(s['levels'])} levels")
-            ui.label(" · ".join(parts)).classes("edh-muted text-caption")
+            ui.label(" · ".join(filter(None, parts))).classes("edh-muted text-caption")
         time_range_label.text = f"available {t[0][:10]} → {t[1][:10]}"
         render_extras()
         rebuild_vars()
@@ -1550,7 +1618,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         if lv:
             level_select.props(f'label="{"Pressure levels (hPa)" if lv["field"] == "pressure_level" else lv["field"].replace("_", " ").capitalize()}"')
             level_select.options = lv["values"]
-            level_select.value = [l for l in f["levels"] if l in lv["values"]]
+            nums = {level_number(x) for x in f["levels"]}  # a job file says 15 where this dataset's form says 15_m
+            level_select.value = [x for x in lv["values"] if level_number(x) in nums]
             level_select.update()
         level_row.set_visibility(bool(lv))
         render_cds_box(d)
@@ -1680,7 +1749,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 d["tier"], "as the CDS produces it")
             steps.append(("Input format", label, sub))
         else:
-            steps.append(("Input format", "Zarr", "Earth Data Hub chunks"))
+            steps.append(("Input format", "Zarr", f"{SOURCE_NAMES[f['source']]} chunks"))
         if cds and d is not None and d["tier"] not in ("grib", "netcdf"):
             ok = d["tier"] != "table"
             steps.append(("Output", "Files" if ok else "Not available",
@@ -1756,10 +1825,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
         var_table.update()
         if cds:
             f["target_mode"] = "create"
-        for el in (conn_row, sample_row, quota_row, wait_row, rotate_row):
+        sample_btn.text = (f"Measure on a sample · {SAMPLE_REQUESTS} "
+                           f"{'chunks' if f['source'] == 'arco' else 'requests'}")
+        for el in (conn_row, sample_row):
             el.set_visibility(not cds)
+        for el in (quota_row, wait_row, rotate_row):
+            el.set_visibility(f["source"] == "edh")
         cds_settings.set_visibility(cds)
-        combine_row.set_visibility(not cds)
+        combine_row.set_visibility(f["source"] == "edh")
 
     async def switch_source(e):
         v = e.value
@@ -2021,6 +2094,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         for _, d in on:
             levels += [lv for lv in d.get("levels") or [] if lv not in levels]
         if levels:
+            hybrid = any(d.get("level_dim") == "hybrid" for _, d in on)
+            level_select.props(f'label="{"Model levels (1: top, 137: surface)" if hybrid else "Pressure levels (hPa)"}"')
             level_select.options = levels
             level_select.value = [lv for lv in f["levels"] if lv in levels]
             level_select.update()
@@ -2127,13 +2202,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
             cds = f["source"] == "cds"
             cur = store.get(name) or ([] if cds else [v["default_stat"]])
             with ui.row().classes("items-center gap-3"):
-                ui.label(name).classes("w-56 edh-mono" if cds else "w-20 edh-mono")
+                ui.label(name).classes({"cds": "w-56 edh-mono", "arco": "w-64 edh-mono break-all"}.get(
+                    f["source"], "w-20 edh-mono"))
                 out = ui.label().classes("edh-muted text-caption edh-mono")
 
                 def show(vals, n=name, out=out, cds=cds):
                     vals = vals or []
                     if cds:
-                        out.text = ("Default: sum for accumulations, mean otherwise" if not vals else
+                        out.text = ("Default: sum for accumulations, first value for directions and codes, mean otherwise" if not vals else
                                     "Output named after the GRIB field" + ("" if len(vals) == 1 else
                                     ", " + ", ".join(f"…_{x}" for x in vals)))
                         return
@@ -2293,7 +2369,6 @@ def build_page(be, local: bool = False, embedded: bool = False):
         t_start = res["time_start"]
         t_end = res["time_end"]
         n_steps = res["time_len"]
-        step_s = res.get("step_seconds", 3600)
         extend_msg.content = (
             f"**Existing Icechunk dataset found**: `{res['icechunk_path']}`\n\n"
             f"• **Time coverage**: `{t_start[:16]}` to `{t_end[:16]}` ({n_steps:,} steps)\n\n"
@@ -2324,17 +2399,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 if k_ in a_spec:
                     f[k_] = a_spec[k_]
 
-        import pandas as pd
-        if f.get("extend_direction") == "forward":
-            next_start = pd.to_datetime(t_end) + pd.Timedelta(seconds=step_s)
-            f["start"] = next_start.strftime("%Y-%m-%d")
-            f["start_hour"] = next_start.hour
-        elif f.get("extend_direction") == "backward":
-            prev_end = pd.to_datetime(t_start) - pd.Timedelta(seconds=step_s)
-            f["end"] = prev_end.strftime("%Y-%m-%d")
-            f["end_hour"] = prev_end.hour
-
+        ctx["extend"] = {"store": p, **{k: res[k] for k in ("next_start", "prev_end")}}
+        suggest_period()
         later(schedule_plan)
+
+    def suggest_period():
+        """Go on where the inspected store ends (or, backward, begins)."""
+        if (ctx.get("extend") or {}).get("store") == (f.get("target_store") or "").strip() != "":
+            f.update(continue_from(ctx["extend"], f))
 
     def rec_of() -> tuple:
         """The recommended chunk layout and why; ("auto", "") until a plan has one."""
@@ -2377,7 +2449,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
             source=f["source"],
             dataset=f["dataset"], collection=f["collection"], dataset_url=None if cds else info.get("url"),
             variables=list(f["variables"]),
-            levels=([float(x) for x in f["levels"]] if cds else list(f["levels"])) or None,
+            levels=([level_number(x) for x in f["levels"]] if cds else list(f["levels"])) or None,
             cds=CdsSpec(grid=grid, options={k: v for k, v in f["cds_options"].items() if v not in (None, [], "")},
                         max_inflight=int(f["max_inflight"] or 4), pack=f["pack"],
                         max_request_gb=float(f["max_request_gb"] or 10)),
@@ -2387,8 +2459,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
                           end_hour=end_hour, freq=f["freq"], hours=int(f["hours"] or 1),
                           tz_offset=int(f["tz_offset"] or 0),
                           stats={k: v for k, v in f["stats"].items() if k in f["variables"] and v}),
-            area=AreaSpec(mode=f["mode"], west=float(f["west"] or 0), south=float(f["south"] or 0),
-                          east=float(f["east"] or 0), north=float(f["north"] or 0), points=pts,
+            area=AreaSpec(mode=f["mode"], west=box_edge(f, "west"), south=box_edge(f, "south"),
+                          east=box_edge(f, "east"), north=box_edge(f, "north"), points=pts,
                           lon_convention=f["lon_convention"]),
             output=OutputSpec(
                 directory=f["directory"], name=f["name"], export_zarr=f["out_format"] != "icechunk",
@@ -2419,7 +2491,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         """Disable Launch and say why in one line under it (the reasons come from the same checks)."""
         launch_btn.disable()
         plan_bar_text.text = "Planning…" if kw.get("planning") else "Select variables to see the plan"
-        text = launch_reason(False, bool(f.get("key")), **({"error": reason} if reason else {}), **kw)
+        text = launch_reason(False, have_key(), **({"error": reason} if reason else {}), **kw)
         launch_why.text = text
         launch_why.set_visibility(bool(text))
 
@@ -2525,7 +2597,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         seq = ctx["plan_seq"]
         summary.clear()
         with summary:
-            if not f.get("key"):
+            if not have_key():
                 ui.label("Add your key in the Keys tab to check licences and costs and to download."
                          if f["source"] == "cds" else
                          "Add your key in the Keys tab to view request cost and plan downloads.").classes("edh-muted")
@@ -2552,6 +2624,10 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     return
             try:
                 spec_ = build_spec()
+                if spec_.output.target_mode != "extend":
+                    spec_.output.check()
+                    if not re.match(r"[/~\\]|[A-Za-z]:", spec_.output.directory):
+                        raise ValueError("the output directory must be a full path (starting with / or ~)")
                 async with plan_lock():  # one plan at a time: a form changed meanwhile skips the stale ones
                     if seq != ctx["plan_seq"]:
                         return
@@ -2643,7 +2719,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 kpi("Fields", f"{s['fields']:,}", "variables × levels × time steps", help=HELP_FIELDS)
                 kpi("Time steps", f"{s['steps']:,}" if s["steps"] else "—", "requested from the CDS")
             if s["first"]:
-                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}")
+                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}" + (" (UTC)" if f["tz_offset"] else ""))
             kv("Area", "N {} · W {} · S {} · E {}".format(*s["area"]) if s["area"] else
                "whole domain (cut after download)" if f["mode"] != "global" else "global")
             kv("Grid", s["grid"].split("/")[0] + "°" if s["grid"] else "native")
@@ -2733,9 +2809,12 @@ def build_page(be, local: bool = False, embedded: bool = False):
         est = plan["est"]
         ctx["est"] = est
         render_conn_hint(plan, smp)
-        plan_bar_text.text = f"{s['requests']:,} requests · ≈ {human_bytes(est['download'])}"
+        plan_bar_text.text = (f"{s['requests']:,} {'chunks' if f['source'] == 'arco' else 'requests'} · "
+                              f"≈ {human_bytes(est['download'])}")
         n_s = plan["sample_n"]
-        sample_btn.text = f"Measure on a sample · {n_s} request{'s' if n_s != 1 else ''}"
+        arco = f["source"] == "arco"
+        noun = "chunk" if arco else "request"
+        sample_btn.text = f"Measure on a sample · {n_s} {noun}{'s' if n_s != 1 else ''}"
         k = plan["key"]
         used = k["usage"]["used"] if k else 0
         limit = int(k["quota"] * f["quota_safety"]) if k else 0
@@ -2746,13 +2825,14 @@ def build_page(be, local: bool = False, embedded: bool = False):
             with ui.row().classes("w-full items-center gap-4 no-wrap"):
                 ring = min(1.0, share) if k else 0
                 color = "positive" if share <= 0.5 else "warning" if share <= 1 else "negative"
-                ui.circular_progress(value=ring, show_value=False, size="84px", color=color).props(
-                    'thickness=0.18 track-color=grey-9 aria-label="Share of the remaining monthly quota this job uses"')
+                if not arco:
+                    ui.circular_progress(value=ring, show_value=False, size="84px", color=color).props(
+                        'thickness=0.18 track-color=grey-9 aria-label="Share of the remaining monthly quota this job uses"')
                 with ui.column().classes("gap-0"):
                     ui.label(f"{s['requests']:,}").classes("edh-hero-value")
                     with ui.row().classes("items-center gap-1 no-wrap"):
-                        ui.label("requests").classes("edh-muted")
-                        tip(HELP_REQUESTS_EDH)
+                        ui.label("source chunks" if arco else "requests").classes("edh-muted")
+                        tip(HELP_REQUESTS_ARCO if arco else HELP_REQUESTS_EDH)
                     if k:
                         ui.label(f"{100 * share:.1f}% of {left:,} left this month" if share <= 1 else
                                  f"{share:.1f}× this month's remaining {left:,}").classes(f"text-caption text-{color}")
@@ -2767,8 +2847,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
             with ui.grid(columns=2).classes("w-full gap-3"):
                 kpi("Download", f"≈ {human_bytes(est['download'])}",
                     "measured" + plus_minus(est.get("download_err")) if est["download_measured"]
-                    else "estimate · whole source chunks",
-                    help=HELP_DOWNLOAD_EDH)
+                    else "estimate · parts of source chunks" if arco else "estimate · whole source chunks",
+                    help=HELP_DOWNLOAD_ARCO if arco else HELP_DOWNLOAD_EDH)
                 fmt = f["out_format"]
                 kpi({"zarr": "Zarr on disk", "both": "Zarr + Icechunk on disk", "icechunk": "Icechunk on disk"}[fmt],
                     f"≈ {human_bytes(plan['disk']['final'] if plan.get('disk') else est['zarr'] * (2 if fmt == 'both' else 1))}",
@@ -2778,7 +2858,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
                     f"at {human_bytes(est['throughput'])}/s" if est["eta_s"] else "measure on a sample",
                     help=HELP_ETA)
             if s["first"]:
-                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}")
+                kv("Period", f"{s['first'][:16]} → {s['last'][:16]}" + (f" (UTC{o:+d})" if (o := int(f["tz_offset"] or 0)) else ""))
             kv("Grid", " × ".join(map(str, s["space"])) + (" points" if f["mode"] == "points" else ""),
                help=HELP_GRID)
             regrid_kv(plan)
@@ -2876,7 +2956,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
     ui.timer(1.0, lambda: _watch_form(f, ctx, schedule_plan, render_stats, draw_rect))
 
     async def launch():
-        if not f.get("key"):
+        if not have_key():
             ui.notify("Please configure an API key in the Keys tab first", type="warning")
             return
         if f.get("target_mode") == "extend" and not (f.get("target_store") or "").strip():
@@ -2905,6 +2985,9 @@ def build_page(be, local: bool = False, embedded: bool = False):
         try:
             raw = await e.file.read()
             spec_ = JobSpec.parse(json.loads(raw.decode("utf-8")))
+            data_sources.get(spec_.source)
+            if spec_.time.freq not in FREQS:
+                raise ValueError(f"unknown time step {spec_.time.freq!r}; known: {', '.join(FREQS)}")
         except (ValueError, UnicodeDecodeError) as ex:  # JSONDecodeError is a ValueError
             ui.notify(f"{e.file.name}: {ex}", type="negative", multi_line=True)
             return
@@ -2941,8 +3024,11 @@ def build_page(be, local: bool = False, embedded: bool = False):
                 ui.label(line + (" (saturated)" if smp["saturated"] else "")).classes("edh-muted text-caption")
             ui.label(f"latency {smp['latency_s']:.2f} s · {_ago(smp['time'])}").classes("edh-muted text-caption")
 
-    def ask_sample():
+    async def ask_sample():
         plan = ctx["plan"]
+        if plan and not needs_key(f["source"]):  # no quota to ask about
+            await run_sample(plan["sample_n"])
+            return
         key = plan and plan["key"]
         if not plan or not key:
             ui.notify("select a dataset, variables and a key first", type="warning")
@@ -2966,7 +3052,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         dlg.open()
 
     async def run_sample(n):
-        if not ctx["plan"] or not f["key"]:
+        if not ctx["plan"] or not have_key():
             return
         sample_btn.disable()
         sample_status.text = f"downloading 0/{n} chunks…"
@@ -2976,7 +3062,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
 
         try:
             await be.call("sample_run", spec=build_spec().to_dict(), key=f["key"], n=n, on_event=prog)
-            sample_status.text = f"measured on {n} chunks ({n} requests)"
+            sample_status.text = f"measured on {n} chunks" + (f" ({n} requests)" if f["source"] == "edh" else "")
             ctx["plan_cache"].clear()  # the estimates now use the measurement
         except (BackendError, ValueError) as e:
             sample_status.text = ""
@@ -3024,7 +3110,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
             jobs_announce.set_text(". ".join(changed))
         balances: dict = {}  # API key -> status, read once per refresh
         for s_ in jobs:
-            if s_.get("alive") or s_.get("status") in ("completed", "unreadable") or not s_.get("spec") or is_cds(s_):
+            if s_.get("alive") or s_.get("status") in ("completed", "unreadable") or not s_.get("spec") or source_of(s_) != "edh":
                 continue
             dl = s_["spec"].get("download") or {}
             name = dl.get("key")
@@ -3224,7 +3310,7 @@ def build_page(be, local: bool = False, embedded: bool = False):
         req_done = ((s.get("requests_job", 0) or 0) + (s.get("requests_run", 0) or 0)
                     if st in ACTIVE else s.get("requests_job", 0) or 0)
         if req_total:
-            kpi("Requests", f"{req_done:,}", f"of {req_total:,}")
+            kpi("Chunks" if source_of(s) == "arco" else "Requests", f"{req_done:,}", f"of {req_total:,}")
         if st == "waiting_quota":
             r = next_reset()
             kpi("Resumes", f"{r.day} {r:%b}", f"after {r:%H:%M} UTC")
@@ -3486,6 +3572,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         """Resume; asks which key when there is a choice to make: the job is a colleague's, it stopped on its
         quota, or this account has several keys for its source."""
         spec = s.get("spec") or {}
+        if not needs_key(source_of(s)):
+            return act("job_resume", "job resumed", jid=s["id"])
         names = _my_keys(spec.get("source") or "edh")
         own = (spec.get("download") or {}).get("key")
         if not s.get("mine", True) or s.get("status") == "paused_quota" or len(names) > 1 or (
@@ -3496,6 +3584,12 @@ def build_page(be, local: bool = False, embedded: bool = False):
     def choose_key(s, takeover: bool = False):
         spec = s.get("spec") or {}
         src = spec.get("source") or "edh"
+        if not needs_key(src):  # only a takeover comes here
+            confirm(f"Take over {s['id']}? The job pauses after the unit it is processing, then resumes under your "
+                    "account. Keep the app open until it has resumed.",
+                    lambda: act("job_takeover", "pausing the job: it resumes under your account when it has stopped",
+                                jid=s["id"]), yes="Take over", no="Cancel")
+            return
         names = _my_keys(src)
         if not names:
             ui.notify("add an API key for this source in the Keys tab first", type="warning")
@@ -3852,6 +3946,8 @@ def build_page(be, local: bool = False, embedded: bool = False):
         with keys_box:
             for src in srcs:
                 pid = src["id"]
+                if not src.get("needs_key", True):
+                    continue
                 with ui.row().classes("items-center gap-2 w-full pt-2"):
                     ui.icon("hub", color="secondary")
                     ui.label(src["title"]).classes("text-h6").props("role=heading aria-level=2")
@@ -4131,7 +4227,8 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: bool = True, stdio: 
         if stdio:
             print(BUSY, flush=True)
             sys.exit(3)
-        raise SystemExit(f"port {port} is in use: choose another with --port")
+        raise SystemExit(f"cannot listen on {host}, port {port}: the port is in use (choose another with --port) or "
+                         f"{host} is not an address of this computer")
     if tok:
         app.add_middleware(TokenMiddleware, token=tok)
 

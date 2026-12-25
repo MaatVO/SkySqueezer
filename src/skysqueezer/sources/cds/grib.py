@@ -40,6 +40,7 @@ class Message:
     ni: int
     nj: int
     grid_type: str
+    origin: tuple[float, float] | None = None  # latitude, longitude of the first point (regular grids)
 
 
 @dataclass
@@ -66,6 +67,24 @@ def _valid(ec, h) -> pd.Timestamp:
     return pd.Timestamp(f"{int(d):08d}") + pd.Timedelta(hours=int(t) // 100, minutes=int(t) % 100)
 
 
+def _origin(ec, h) -> tuple[float, float] | None:
+    if _get(ec, h, "gridType") != "regular_ll":
+        return None
+    lat, lon = _get(ec, h, "latitudeOfFirstGridPointInDegrees"), _get(ec, h, "longitudeOfFirstGridPointInDegrees")
+    return None if lat is None or lon is None else (float(lat), float(lon))
+
+
+def on_grid(msg: Message, g: "Grid") -> bool:
+    """Whether a message's values are on grid ``g`` (same shape and, for a regular grid, the same first point): the
+    CDS puts fields of different grids in one file (ERA5's ocean waves are coarser than its atmosphere)."""
+    if (msg.nj, msg.ni) != g.shape or (msg.grid_type == "regular_ll") != (g.kind == "regular"):
+        return False
+    if g.kind != "regular" or msg.origin is None:
+        return True
+    return (abs(msg.origin[0] - float(g.lat[0])) < 1e-3
+            and abs((msg.origin[1] - float(g.lon[0]) + 180.0) % 360.0 - 180.0) < 1e-3)
+
+
 def index(path) -> list[Message]:
     """Every message of a GRIB file, from its headers only."""
     ec = _eccodes()
@@ -85,7 +104,7 @@ def index(path) -> list[Message]:
                     level=float(_get(ec, h, "level", 0) or 0), valid=_valid(ec, h),
                     ni=int(_get(ec, h, "Ni", 0) or _get(ec, h, "Nx", 0) or 0),
                     nj=int(_get(ec, h, "Nj", 0) or _get(ec, h, "Ny", 0) or 0),
-                    grid_type=str(_get(ec, h, "gridType", ""))))
+                    grid_type=str(_get(ec, h, "gridType", "")), origin=_origin(ec, h)))
             finally:
                 ec.codes_release(h)
     return out
@@ -119,7 +138,10 @@ def grid(path, msg: Message) -> Grid:
             lon0 = _get(ec, h, "longitudeOfFirstGridPointInDegrees")
             dj, di = _get(ec, h, "jDirectionIncrementInDegrees"), _get(ec, h, "iDirectionIncrementInDegrees")
             lat = lat0 + np.arange(msg.nj) * (dj if lat1 >= lat0 else -dj)
-            lon = lon0 + np.arange(msg.ni) * di
+            if _get(ec, h, "jPointsAreConsecutive", 0) or _get(ec, h, "alternativeRowScanning", 0):
+                raise RuntimeError(f"the GRIB fields of {msg.short_name} are stored in an unusual order (column by column "
+                                   "or alternating rows), which this app does not read")
+            lon = lon0 + np.arange(msg.ni) * (-di if _get(ec, h, "iScansNegatively", 0) else di)
             return Grid("regular", np.round(lat, 6), np.round(lon, 6))
         lat = np.asarray(ec.codes_get_array(h, "latitudes"), dtype="f8").reshape(msg.nj, msg.ni)
         lon = np.asarray(ec.codes_get_array(h, "longitudes"), dtype="f8").reshape(msg.nj, msg.ni)

@@ -74,6 +74,18 @@ its cost, and the planner counts them the same way.
 
 The size of a request does not depend on the memory of the machine: results are read in slabs (see below).
 
+### Times and grids that need care
+
+- **Forecasts** (CERRA, with a lead time): the CDS is asked for the hour a forecast *starts*; the store holds the
+  hour it is *valid* for (start + lead time). The planner asks for the starts that give the period you chose,
+  including those of the day before. Lead times that give the same hour twice (1 h and 4 h of forecasts started
+  every 3 hours) are refused, because a store holds one value per time.
+- **Monthly means** are matched by month, whatever day or hour the CDS stamps them with. The products "by hour of
+  day" hold 24 values per month and are refused.
+- **ERA5 ocean waves** are on a 0.5° grid, the other single-level variables on 0.25°. Download them as two jobs, or
+  choose a grid in **Grid** and the CDS puts them all on it.
+- **Points** outside the dataset's domain are refused instead of taking a cell on its edge.
+
 ### Free checks before launch
 
 Before the job starts, and again when it plans (`fit_costs`):

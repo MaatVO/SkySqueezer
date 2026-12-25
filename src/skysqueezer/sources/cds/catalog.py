@@ -180,6 +180,14 @@ def _tier(widgets: dict, formats: list[str], summary: dict | None) -> str:
     return "netcdf"
 
 
+def _wave_variables(dataset_id: str, ws: dict) -> list[str]:
+    """ERA5's ocean wave variables: the CDS delivers them on their own grid, coarser than the atmosphere's."""
+    if not dataset_id.startswith("reanalysis-era5-"):
+        return []
+    groups = ((ws.get("variable") or {}).get("details") or {}).get("groups") or []
+    return [str(v) for g in groups if "ocean wave" in str(g.get("label")).lower() for v in g.get("values", [])]
+
+
 def describe(dataset_id: str, refresh: bool = False) -> dict:
     """What the app needs from a dataset's form (see the module docstring)."""
     ws = {w["name"]: w for w in form(dataset_id, refresh) if w.get("name")}
@@ -240,6 +248,7 @@ def describe(dataset_id: str, refresh: bool = False) -> dict:
         "end": (summary or {}).get("end"),
         "tier": _tier(ws, formats, summary),
         "variables": variables,
+        "waves": _wave_variables(dataset_id, ws),
         "levels": levels,
         "time": tm,
         "area": area,  # None: CDS always sends the whole domain (cut locally)

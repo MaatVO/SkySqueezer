@@ -24,14 +24,17 @@ The size of a request does not depend on the memory of the machine: the processo
 ``CdsSpec.pack = "month"`` keeps one month per request instead (ECMWF's general advice for tape-archived data).
 """
 
+import copy
 import math
 import re
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
-from ...job import JobSpec
-from ...planner import PlanError, make_regridder
+from ...job import FREQS, STATS, JobSpec
+from ...planner import PlanError, check_area, make_regridder
+from ...util import level_number
 from .client import canonical, request_hash
 
 DEFAULT_LIMIT = 60_000.0  # until costing tells the dataset's own
@@ -41,6 +44,7 @@ KNOWN_LIMITS = {"reanalysis-era5-single-levels": 121_000.0, "reanalysis-era5-pre
 # option values whose fields share variable, level and time with another value's: one store cannot hold them
 MULTI_OK = {"leadtime_hour"}  # several lead times give different validity times
 ENSEMBLE = re.compile(r"ensemble_member|members$")
+WAVE_STEP = 0.5  # spacing of ERA5's ocean wave fields in degrees (the atmosphere: 0.25)
 MAX_VAR_GROUPS = 16  # variable splits tried when packing
 BYTES_PER_POINT = 2  # GRIB, 16-bit simple packing (as delivered by CDS for ERA5 and CERRA)
 FIELD_OVERHEAD = 200  # GRIB headers per field
@@ -60,6 +64,23 @@ def grid_step(desc: dict) -> list | None:
     if desc.get("tier") != "grib" and min(float(step[0]), float(step[-1])) < MIN_GRID_STEP:
         return None
     return [float(step[0]), float(step[-1])]
+
+
+def _lon_span(lons: list[float]) -> tuple[float, float]:
+    """The shortest west … east range holding every longitude (east may pass 180): points on both sides of the
+    180° meridian must not ask for the whole latitude band."""
+    x = sorted({_lon180(v) for v in lons})
+    gaps = [(b - a, i) for i, (a, b) in enumerate(zip(x, [*x[1:], x[0] + 360.0]))]
+    _, i = max(gaps)
+    return (x[0], x[-1]) if i == len(x) - 1 else (x[i + 1], x[i] + 360.0)
+
+
+def _in_range(box: tuple, cell: float) -> tuple:
+    """A box around points, as the CDS takes it: east may pass 180, west may not go below -180."""
+    n, w, s, e = box
+    if e - w >= 360.0 - cell:
+        return (n, -180.0, s, 180.0 - cell)
+    return (n, w + 360.0, s, e + 360.0) if w < -180.0 else box
 
 
 def input_format(desc: dict) -> str:
@@ -90,7 +111,10 @@ def _num(x: float):
 
 
 def _level_str(v) -> str:
-    f = float(v)
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
     return str(int(f)) if f.is_integer() else str(v)
 
 
@@ -151,6 +175,10 @@ class CdsPlan:
 
     def __post_init__(self):
         s, d = self.spec, self.desc
+        if d["time"]["kind"] in ("ym", "y") and s.time.tz_offset:  # a month of UTC days, whatever the local time
+            s = self.spec = copy.deepcopy(s)
+            s.time.tz_offset = 0
+            self.warnings.append("the UTC offset is ignored: this dataset holds whole months or years")
         if d.get("tier") == "table":
             raise PlanError("in-situ observation tables cannot be converted to a gridded store")
         self.dataset = s.dataset
@@ -160,6 +188,7 @@ class CdsPlan:
         if d.get("unsupported"):
             raise PlanError(f"{s.dataset} needs fields this app cannot fill yet: {', '.join(d['unsupported'])}")
         self._variables()
+        self._waves()
         self._options()
         self._space()
         self.instants = self._instants()
@@ -176,15 +205,41 @@ class CdsPlan:
         if unknown:
             raise PlanError(f"unknown variables for {s.dataset}: {', '.join(unknown)}")
         self.variables = sorted(set(s.variables))
+        if s.time.freq not in FREQS:
+            raise PlanError(f"unknown time step {s.time.freq}")
+        if s.time.freq == "hours" and s.time.hours < 1:
+            raise PlanError("hours must be >= 1")
+        bad = {x for v in s.time.stats.values() for x in v} - set(STATS)
+        if bad and s.time.freq != "none":
+            raise PlanError(f"unknown statistic {', '.join(sorted(map(str, bad)))}; choose from {', '.join(STATS)}")
         self.level_field = (d.get("levels") or {}).get("field")
         self.levels: list[str] = []
         if self.level_field:
             avail = d["levels"]["values"]
-            wanted = [_level_str(l) for l in s.levels] if s.levels else list(avail)
+            by_number = {level_number(x): x for x in avail}  # a job file may say 15 where the form says 15_m
+            wanted = [x if x in avail else by_number.get(level_number(x), x)
+                      for x in map(_level_str, s.levels)] if s.levels else list(avail)
             missing = [l for l in wanted if l not in avail]
             if missing:
                 raise PlanError(f"levels {missing} not available; available: {avail}")
-            self.levels = sorted(set(wanted), key=lambda x: float(x) if x.replace(".", "", 1).isdigit() else 0)
+            self.levels = sorted(set(wanted), key=lambda x: level_number(x) or 0)
+            if d.get("tier") == "grib" and any(level_number(x) is None for x in self.levels):
+                raise PlanError(f"levels without a number cannot be stored: {self.levels}")
+
+    def _waves(self):
+        """ERA5's ocean waves come on a coarser grid than its atmosphere, in the same file: one store holds one
+        grid, so they are not mixed unless the CDS puts everything on one (``cds.grid``)."""
+        known = set(self.desc.get("waves") or [])
+        waves = [v for v in self.variables if v in known]
+        if not waves or self.spec.cds.grid:
+            return
+        if len(waves) < len(self.variables):
+            other = next(v for v in self.variables if v not in known)
+            raise PlanError(f"ocean wave variables ({waves[0]}{' …' if len(waves) > 1 else ''}) come on a coarser "
+                            f"grid ({WAVE_STEP:g}°) than the others ({other} …), and one store holds one grid: make "
+                            "one job for the waves and one for the rest, or choose a grid spacing for all of them")
+        if self.desc.get("area"):
+            self.desc = {**self.desc, "area": {**self.desc["area"], "step": [WAVE_STEP, WAVE_STEP]}}
 
     def _options(self):
         """Dataset options: the job's choices, else the form default, else the only value. A required option
@@ -248,6 +303,7 @@ class CdsPlan:
 
     def _space(self):
         a, d = self.spec.area, self.desc
+        check_area(a)
         if self.spec.regrid.save != "original":
             from ...projection import rectangular
             from .output import dataset_projection
@@ -266,13 +322,12 @@ class CdsPlan:
         if a.mode == "points":
             if not a.points:
                 raise PlanError("add at least one point")
-            lats, lons = [p.lat for p in a.points], [_lon180(p.lon) for p in a.points]
+            lats = [p.lat for p in a.points]
+            west, east = _lon_span([p.lon for p in a.points])
             known = grid or grid_step(d)
             pad = max(float(x) for x in known) if known else (0.25 if d.get("tier") == "grib" else UNKNOWN_GRID_PAD)
-            box = (max(lats) + pad, min(lons) - pad, min(lats) - pad, max(lons) + pad)
+            box = (min(90.0, max(lats) + pad), west - pad, max(-90.0, min(lats) - pad), east + pad)
         elif a.mode == "bbox":
-            if a.south > a.north:
-                raise PlanError("south must be <= north")
             west, east = a.west, a.east
             if east < west:  # crosses the antimeridian: CDS accepts east beyond 180
                 east += 360
@@ -293,6 +348,8 @@ class CdsPlan:
         if box is not None and d.get("area") is not None:
             # on the grid, as the CDS does: inward for a box (only the points inside it), outward around points
             sy, sx = (float(grid[0]), float(grid[-1])) if grid else (native[0] or 0, native[1] or 0)
+            if a.mode == "points":
+                box = _in_range(box, sx or pad)
             if sy and sx:
                 inward = a.mode == "bbox"
                 lo, hi = (math.ceil, math.floor) if inward else (math.floor, math.ceil)
@@ -328,12 +385,57 @@ class CdsPlan:
             self.points = next((p for k, p in NATIVE_POINTS.items() if self.dataset.startswith(k)), None)
 
     # ------------------------------------------------------------ time
+    def _lead_hours(self) -> list[int]:
+        """The lead times (hours) of a forecast job, else nothing."""
+        v = self.options.get("leadtime_hour") if self.desc["time"]["kind"] == "ymd" else None
+        v = v if isinstance(v, list) else [v] if v else []
+        if not all(str(x).isdigit() for x in v):
+            raise PlanError(f"lead times must be hours, not {v}")
+        return sorted({int(x) for x in v})
+
+    def _forecast_times(self, inits: pd.DatetimeIndex) -> tuple[pd.DatetimeIndex, pd.DatetimeIndex]:
+        """The validity times that forecasts started at ``inits`` give (start + lead time), sorted, and the start of
+        each. Long lead times exist for some starts only (CERRA: 00 and 12 UTC), as the constraints tell."""
+        from .catalog import allowed
+
+        base = {**self.options, "variable": self.variables}
+        ok = {}
+        for h in sorted({f"{x:%H:%M}" for x in inits}):
+            have = allowed(self.table, {**base, "time": [h]}).get("leadtime_hour") if self.table else None
+            ok[h] = {int(x) for x in have if str(x).isdigit()} if have is not None else set(self.leads)
+        pairs = sorted((t + pd.Timedelta(hours=n), t) for t in inits for n in self.leads if n in ok[f"{t:%H:%M}"])
+        # the data are listed by the start of the forecasts: none before the archive begins, so its first hours are not
+        # there, and the last ones reach past its end
+        (first, last), years = self._coverage(), set(self.desc["time"].get("years") or [])
+        if listed := set((allowed(self.table, base) if self.table else {}).get("year") or []):
+            years = years & listed or listed
+        there = [(a, b) for a, b in pairs if (first is None or b >= first) and (last is None or b <= last)
+                 and (not years or str(b.year) in years)]
+        self.not_made = pd.DatetimeIndex(sorted({a for a, _ in pairs} - {a for a, _ in there}))
+        pairs = there
+        if not pairs:
+            raise PlanError(f"no forecast has the lead times {self.leads}")
+        return pd.DatetimeIndex([a for a, _ in pairs]), pd.DatetimeIndex([b for _, b in pairs])
+
+    def _coverage(self) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+        """The first instant and the end of the last day the catalogue lists."""
+        a, b = (pd.Timestamp(self.desc[k]) if self.desc.get(k) else None for k in ("start", "end"))
+        a, b = (x.tz_localize(None) if x is not None and x.tzinfo else x for x in (a, b))
+        return a, None if b is None else b + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+
     def _instants(self) -> pd.DatetimeIndex | None:
         """Every UTC instant the job needs (None for datasets without a time selection)."""
         t, d = self.spec.time, self.desc
         kind = d["time"]["kind"]
+        self.leads: list[int] = []
+        self.inits = None  # the times asked for: a forecast's start times, else the instants themselves
         if kind in ("none", "date"):
             return None
+        if kind == "ym" and any("by_hour_of_day" in str(x) for v in self.options.values()
+                                for x in (v if isinstance(v, list) else [v])):
+            raise PlanError("averages by hour of day hold 24 values per month, and a store holds one value per time: "
+                            "choose the monthly averages")
+        self.leads = self._lead_hours()
         if not (0 <= t.start_hour <= 23 and 0 <= t.end_hour <= 23):
             raise PlanError("the hours must be between 0 and 23")
         off = pd.Timedelta(hours=t.tz_offset)
@@ -349,10 +451,27 @@ class CdsPlan:
             raise PlanError("start must be before end")
         if kind == "ymd":  # every step of the dataset whose local time is in the period
             times = d["time"]["times"] or ["00:00"]
-            days = pd.date_range((start - off).floor("D"), (end - off).ceil("D"), freq="D")
+            back = pd.Timedelta(hours=max(self.leads, default=0))  # forecasts started before the period reach into it
+            days = pd.date_range((start - off - back).floor("D"), (end - off).ceil("D"), freq="D")
             inst = pd.DatetimeIndex([day + pd.Timedelta(hours=int(h[:2]), minutes=int(h[3:5]))
                                      for day in days for h in times])
-            inst = inst[(inst + off >= start) & (inst + off < end)]
+            init = inst
+            if self.leads:
+                inst, init = self._forecast_times(inst)
+            keep = np.asarray((inst + off >= start) & (inst + off < end))
+            inst, init = inst[keep], init[keep]
+            if self.leads:
+                if not len(inst):
+                    raise PlanError("no data in the selected period")
+                gone = self.not_made[(self.not_made + off >= start) & (self.not_made + off < end)]
+                if len(gone):
+                    self.warnings.append(f"no forecast in the archive gives {len(gone)} of the hours asked for "
+                                         f"({str(gone[0])[:16]} .. {str(gone[-1])[:16]} UTC): they are left out")
+            if inst.has_duplicates:
+                raise PlanError(f"the lead times {', '.join(map(str, self.leads))} h of successive forecasts give the same "
+                                "times twice, and a store holds one value per time: choose fewer (forecasts started every "
+                                "3 hours: 1, 2, 3)")
+            start_of = dict(zip(inst, init))
         elif kind == "ym":  # monthly products: the months the period touches
             inst = pd.date_range(start.to_period("M").to_timestamp(), end, freq="MS", inclusive="left")
         else:  # yearly products
@@ -366,18 +485,11 @@ class CdsPlan:
                 keep = pd.Series(range(len(inst))).groupby(lab.values).first().values
                 inst = inst[keep]
         # the catalogue's coverage
-        cov0 = pd.Timestamp(self.desc.get("start")) if self.desc.get("start") else None
-        cov1 = pd.Timestamp(self.desc.get("end")) if self.desc.get("end") else None
-        if cov0 is not None:
-            cov0 = cov0.tz_localize(None) if cov0.tzinfo else cov0
-        if cov1 is not None:
-            cov1 = cov1.tz_localize(None) if cov1.tzinfo else cov1
-            cov1 = cov1 + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
-        self.cov0, self.cov1 = cov0, cov1
+        cov0, cov1 = self.cov0, self.cov1 = self._coverage()
         n = len(inst)
         if cov0 is not None:
             inst = inst[inst >= cov0]
-        if cov1 is not None:
+        if cov1 is not None and not self.leads:
             inst = inst[inst <= cov1]
         if self.frozen:
             inst = inst[(inst >= pd.Timestamp(self.frozen[0])) & (inst <= pd.Timestamp(self.frozen[1]))]
@@ -386,15 +498,16 @@ class CdsPlan:
             self.warnings.append(f"the period was clipped to the available data ({str(cov0)[:10]} .. {str(cov1)[:10]})")
         if not len(inst):
             raise PlanError("no data in the selected period")
+        self.inits = pd.DatetimeIndex(sorted({start_of[x] for x in inst})) if self.leads else inst
         years = set(d["time"].get("years") or [])
-        if years and not {str(y) for y in inst.year} <= years:
-            missing = sorted({str(y) for y in inst.year} - years)
+        if years and not {str(y) for y in self.inits.year} <= years:
+            missing = sorted({str(y) for y in self.inits.year} - years)
             raise PlanError(f"years {missing[:5]} are not available for this dataset")
         return inst
 
     def _blocks(self) -> list[_Block]:
         kind = self.desc["time"]["kind"]
-        inst = self.instants
+        inst = self.inits
         if kind == "ymd":
             out = []
             for (y, m), g in pd.Series(inst, index=inst).groupby([inst.year, inst.month]):
@@ -533,7 +646,8 @@ class CdsPlan:
                             req["day"] = b.days
                         if b.times:
                             req["time"] = b.times
-                        out.append(self._make(req, vars_, levs, str(b.start), str(b.end), b.n() * per_vl))
+                        first, last = (pd.Timedelta(hours=f(self.leads, default=0)) for f in (min, max))
+                        out.append(self._make(req, vars_, levs, str(b.start + first), str(b.end + last), b.n() * per_vl))
         return out
 
     def _rounded(self, blocks: list[_Block]) -> list[_Block] | None:

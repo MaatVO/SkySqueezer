@@ -85,7 +85,7 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
     return [
         {"title": f"Your workspace on {where}",
          "body": f"This is where you set up a download. Everything here runs on {where}: keys, jobs and files "
-                 "stay there. A job takes four moves: add an API key, choose the data, check the cost, launch."},
+                 "stay there. A job takes four moves: add an API key (ARCO-ERA5 needs none), choose the data, check the cost, launch."},
         {"el": ".edh-tour-tabs", "title": "Three tabs",
          "body": "<b>New job</b> sets up a download. <b>Jobs</b> follows the ones you started. <b>Keys</b> holds "
                  "your API keys for Earth Data Hub and the Climate Data Store."},
@@ -97,8 +97,9 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
          "body": "Earth Data Hub allows 500,000 requests a month, and every source chunk downloaded is one "
                  "request. The app counts only its own requests: calibrate it in Keys against the official quota "
                  "page."},
-        {"el": ".edh-tour-source", "click": NEW, "open": ".edh-tour-dataset", "title": "Earth Data Hub or Climate Data Store",
-         "body": "Choose where the data comes from. Earth Data Hub reads ERA5 chunks directly. The Climate Data "
+        {"el": ".edh-tour-source", "click": NEW, "open": ".edh-tour-dataset", "title": "Where the data comes from",
+         "body": "Earth Data Hub reads ERA5 chunks directly. ARCO-ERA5 is ERA5 on Google Cloud: no key, no quota, "
+                 "best for many levels or large areas over short periods. The Climate Data "
                  "Store has every Copernicus dataset, but each request waits in a queue: the app packs your "
                  "selection into as few requests as the CDS allows."},
         {"el": ".edh-tour-dataset", "click": NEW, "open": ".edh-tour-dataset", "title": "1 · Dataset",
@@ -142,7 +143,7 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
          "body": "The summary follows every change: requests, download size, output size and the share of your "
                  "monthly quota. Nothing is downloaded yet."},
         {"el": ".edh-tour-sample", "click": NEW, "title": "Measure on a sample (optional)",
-         "body": f"After you confirm, downloads {sample_requests} real chunks ({sample_requests} requests) to "
+         "body": f"Downloads up to {sample_requests} real chunks (on Earth Data Hub, as many requests) to "
                  "measure your line speed and the real output size, then suggests the number of connections."},
         {"el": ".edh-tour-settings", "click": NEW, "title": "Connections and limits",
          "body": "<b>Connections</b>, just above, sets parallel downloads and can change while the job runs. "
@@ -167,7 +168,7 @@ def app_steps(where: str, sample_requests: int, replay_hint: str) -> list[dict]:
 # ------------------------------------------------------------------ welcome
 
 ROUTE = (("Connect", "to your server over SSH, or use this computer"),
-         ("API key", "add your Earth Data Hub or Climate Data Store key"),
+         ("API key", "for Earth Data Hub or the Climate Data Store; ARCO-ERA5 needs none"),
          ("Choose the data", "one or more datasets, variables, time, area and output"),
          ("Check the cost", "requests, sizes and quota, before anything starts"),
          ("Download", "launch the job, then follow it in Jobs"))

@@ -171,6 +171,8 @@ def find_key(name: str) -> ApiKey:
 def get_key(name: str | None = None, provider: str = EDH) -> ApiKey:
     """The named key, or the provider's default; refuses a key of another data source."""
     src = get_source(provider)
+    if not src.needs_key:  # public data: whatever key a job file names, none is used
+        return ApiKey("", "", None, source="none", provider=provider)
     keys = {k.name: k for k in list_keys(provider)}
     if name is not None and name not in keys:
         try:
@@ -195,7 +197,16 @@ def get_key(name: str | None = None, provider: str = EDH) -> ApiKey:
     return keys[name]
 
 
+def counter(k: ApiKey, limit: int | None = None):
+    """What counts the requests made with ``k``: nothing for public data."""
+    from .http import NoCounter, RequestCounter
+
+    return RequestCounter(k.fingerprint, limit=limit) if get_source(k.provider).needs_key else NoCounter()
+
+
 def default_name(provider: str = EDH) -> str | None:
+    if not get_source(provider).needs_key:
+        return None
     try:
         return get_key(provider=provider).name
     except KeyError:
@@ -206,6 +217,8 @@ def add_key(name: str, secret: str, quota: int | None = DEFAULT_QUOTA, make_defa
             provider: str = EDH) -> ApiKey:
     name, secret = name.strip(), secret.strip()
     src = get_source(provider)
+    if not src.needs_key:
+        raise ValueError(f"{src.title} needs no key")
     if not name or not secret:
         raise ValueError("name and key must be non-empty")
     if name in RESERVED:
@@ -230,10 +243,11 @@ def add_key(name: str, secret: str, quota: int | None = DEFAULT_QUOTA, make_defa
 def remove_key(name: str) -> None:
     d = _load()
     entry = d["keys"].pop(name, None)
-    if entry is not None:
-        provider = _provider_of(entry)
-        if _get_default(d, provider) == name:
-            _set_default(d, provider, next((n for n, v in d["keys"].items() if _provider_of(v) == provider), None))
+    if entry is None:
+        raise KeyError(f"no saved API key is called {name!r}")
+    provider = _provider_of(entry)
+    if _get_default(d, provider) == name:
+        _set_default(d, provider, next((n for n, v in d["keys"].items() if _provider_of(v) == provider), None))
     _save(d)
 
 
@@ -267,7 +281,8 @@ async def validate(secret: str, provider: str = EDH) -> tuple[bool, str]:
         from .sources import cds
 
         return await cds.validate(secret)
-    get_source(provider)
+    if not get_source(provider).needs_key:
+        return False, f"{get_source(provider).title} needs no key"
     import aiohttp
 
     url = f"https://{DATA_HOST}/private/test-dataset-v1.zarr/zarr.json"

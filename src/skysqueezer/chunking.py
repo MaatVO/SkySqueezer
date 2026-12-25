@@ -14,6 +14,7 @@ import math
 
 TARGET = 4_000_000  # values per chunk: ~16 MB of float32 before compression
 TS_MAX_STEPS = 87_660  # time-series layout keeps up to ~10 years of hourly steps in one chunk
+ARCO_RATIO = 0.5  # hourly values of ARCO-ERA5 as they are (it keeps every bit; Earth Data Hub rounds to 13)
 LAYOUTS = ("auto", "timeseries", "maps", "custom")
 TITLES = {"auto": "Automatic", "timeseries": "Time series", "maps": "Maps", "custom": "Custom"}
 BLURB = {
@@ -193,7 +194,7 @@ def compression_ratio(plan, measured: float | None = None) -> float:
         return 1.0
     rounded = o.keepbits is not None and o.keepbits <= 13
     if (plan.spec.time.freq == "none" and not getattr(plan, "regridded", False)) or rounded:
-        r = measured if measured else 0.2
+        r = measured if measured else ARCO_RATIO if getattr(plan.ds, "arco", False) else 0.2
         if o.keepbits is not None and o.keepbits < 13:
             r *= 0.6 + 0.4 * o.keepbits / 13
     else:
